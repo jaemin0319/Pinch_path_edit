@@ -136,6 +136,8 @@ def notice_text(ev, session) -> str | None:
         return "수정 모드 켜짐 - 점을 가리키고 집어서 옮기세요" if ev.data.get("on") else "수정 모드 꺼짐"
     if k == "workspace":                         # workspace map preview (--workspace-map): not spoken
         return "빨간 구간은 로봇팔이 닿을 수 없는 곳이에요. 안쪽으로 옮겨 주세요"
+    if k == "workspace_revert":
+        return "작업 가능 범위 밖에서 놓아서 이번 수정을 취소했어요 (수정 전 경로)"
     if k == "hand_refused":
         from .hand_input import REFUSAL_TEXT
         return REFUSAL_TEXT.get(ev.data.get("reason", ""), "손 입력을 처리하지 않았어요")

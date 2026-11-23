@@ -53,8 +53,9 @@ FAIL_DIALOG = {   # validation failure kind -> (title, line 1, line 2)   (design
 FAIL_OTHER = ("경로 검증 실패", "경로의 안전성을 확인하지 못했어요.", "경로를 수정하고 다시 검증해주세요.")
 TOAST_TITLE = {"refused": "요청을 처리하지 않았어요", "hand_refused": "손 입력 확인", "calib": "카메라 정합",
                "regenerated": "경로를 다시 만들었어요", "auto_run_cancelled": "자동 이동 취소", "cancel": "취소했어요",
-               "edit_end": "수정하지 않았어요", "voice_link": "쿠옹이", "workspace": "작업 가능 범위 밖"}
-WARN_KINDS = ("refused", "hand_refused", "regenerated", "auto_run_cancelled", "workspace")
+               "edit_end": "수정하지 않았어요", "voice_link": "쿠옹이", "workspace": "작업 가능 범위 밖",
+               "workspace_revert": "수정 전으로 되돌렸어요"}
+WARN_KINDS = ("refused", "hand_refused", "regenerated", "auto_run_cancelled", "workspace", "workspace_revert")
 # app questions (voice/sim_link.py) -> answer chips: (label, dispatcher command, extra fields)
 ANSWERS = (
     ("검증 후 이동할까요?", (("검증 후 이동", "use_current_path", {"auto_run": True}),)),

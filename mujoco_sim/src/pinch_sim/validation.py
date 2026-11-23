@@ -58,6 +58,7 @@ class Binding:
     start_q_rad: np.ndarray
     model_sha: str
     config_sha: str
+    scene_version: str = ""        # camera obstacles (obstacles.EnvironmentChecker.version); "" = none checked
 
 
 @dataclass
@@ -72,9 +73,14 @@ class ValidationReport:
     extras: dict = field(default_factory=dict)
 
     @property
+    def required(self) -> tuple:
+        """REQUIRED plus the checks this validation was asked for (environment_collision with camera obstacles)."""
+        return REQUIRED + tuple(self.extras.get("required_extra", ()))
+
+    @property
     def execution_allowed(self) -> bool:
         kinds = [c.kind for c in self.checks]
-        if any(kinds.count(k) != 1 for k in REQUIRED):
+        if any(kinds.count(k) != 1 for k in self.required):
             return False
         if any(c.status not in STATUSES for c in self.checks):
             return False
@@ -83,27 +89,32 @@ class ValidationReport:
 
     def blocking(self) -> list:
         kinds = [c.kind for c in self.checks]
-        out = [f"{k}: missing" for k in REQUIRED if k not in kinds]
+        out = [f"{k}: missing" for k in self.required if k not in kinds]
         out += [f"{c.kind}: {c.status} {c.message}" for c in self.checks
-                if (c.required or c.kind in REQUIRED) and c.status != "PASS"]
+                if (c.required or c.kind in self.required) and c.status != "PASS"]
         return out
 
     def summary(self) -> str:
-        n_pass = sum(c.status == "PASS" for c in self.checks if c.kind in REQUIRED)
+        req = self.required
+        n_pass = sum(c.status == "PASS" for c in self.checks if c.kind in req)
         if self.execution_allowed:
-            return f"PASS {n_pass}/{len(REQUIRED)}"
+            return f"PASS {n_pass}/{len(req)}"
         first = next((c for c in self.checks if c.status != "PASS"), None)
         where = f" @ sample {first.sample_index}" if first and first.sample_index is not None else ""
-        return f"FAIL {n_pass}/{len(REQUIRED)}: {first.kind}{where}" if first else "FAIL"
+        return f"FAIL {n_pass}/{len(req)}: {first.kind}{where}" if first else "FAIL"
 
     def to_dict(self) -> dict:
         return {"report_id": self.report_id, "path_id": self.path_id, "execution_allowed": self.execution_allowed,
                 "summary": self.summary(), "blocking": self.blocking(),
                 "checks": [c.to_dict() for c in self.checks],
                 "binding": {"path_fp": self.binding.path_fp, "start_q_rad": self.binding.start_q_rad.tolist(),
-                            "model_sha": self.binding.model_sha, "config_sha": self.binding.config_sha},
+                            "model_sha": self.binding.model_sha, "config_sha": self.binding.config_sha,
+                            "scene_version": self.binding.scene_version},
                 "duration_s": self.trajectory.duration if self.trajectory else None,
-                "compute_s": self.compute_s, "out_of_scope": list(OUT_OF_SCOPE), "extras": self.extras}
+                "compute_s": self.compute_s, "out_of_scope": [
+                    "obstacles the camera did not see (outside the conservative boxes)"
+                    if x == "obstacles other than the floor" and "required_extra" in self.extras else x
+                    for x in OUT_OF_SCOPE], "extras": self.extras}
 
 
 @dataclass
@@ -126,8 +137,13 @@ def _json(x):
     return x
 
 
-def validate(ctx: PlanningContext, path, live_qpos, live_qvel, live_time: float, goal: Goal) -> ValidationReport:
-    """Validate `path` from the live robot state (qpos/qvel arrays copied by the caller)."""
+def validate(ctx: PlanningContext, path, live_qpos, live_qvel, live_time: float, goal: Goal,
+             env=None) -> ValidationReport:
+    """Validate `path` from the live robot state (qpos/qvel arrays copied by the caller).
+
+    env (obstacles.EnvironmentChecker, optional): obstacles seen by the camera. Then environment_collision is one more
+    REQUIRED check (every arm body against every obstacle box on the executed spline) and the report is bound to
+    env.version (the scene snapshot)."""
     t_start = time.time()
     cfg, idx = ctx.cfg, ctx.idx
     vc, lim = cfg["validation"], cfg["limits"]
@@ -335,6 +351,24 @@ def validate(ctx: PlanningContext, path, live_qpos, live_qvel, live_time: float,
                               "floor_clearance_by_body_m": per_body, "self_clearance_min_m": smin,
                               "self_pair": spair, "samples": len(qq)})
 
+    # 8b camera obstacles (only when asked: env) -----------------------------------------------------
+    def c_env():
+        if (c := needs("environment_collision", "dense")):
+            return c
+        _, qq, _, _ = state["dense"]
+        ok, worst, bad = env.check_many(qq, stride=2)
+        det = {"min_dist_m": worst.min_dist_m, "body": worst.body, "obstacle": worst.obstacle,
+               "per_body_m": worst.per_body, "clearance_m": env.clearance_m, "scene_version": env.version,
+               "obstacles": len(env.obs), "samples": len(qq)}
+        if not ok:
+            r = env.check(qq[bad])
+            what = "contact" if r.contact else f"{r.min_dist_m * 1000:.1f} mm < {env.clearance_m * 1000:.0f} mm"
+            low = "contact" if worst.contact else f"{worst.min_dist_m * 1000:.1f} mm"
+            return Check("environment_collision", "FAIL", f"{r.body} - {r.obstacle}: {what} (first); closest {low} "
+                         f"({worst.body} - {worst.obstacle})", int(bad), dict(det, body=r.body, obstacle=r.obstacle))
+        return Check("environment_collision", "PASS", f"{len(env.obs)} obstacles; min {worst.min_dist_m * 1000:.1f} mm "
+                     f"({worst.body} - {worst.obstacle}), clearance {env.clearance_m * 1000:.0f} mm", details=det)
+
     # 9 ----------------------------------------------------------------------------------------
     def c_timing():
         if (c := needs("timing", "traj")):
@@ -418,6 +452,7 @@ def validate(ctx: PlanningContext, path, live_qpos, live_qvel, live_time: float,
     for kind, fn in (("path_wellformed", c_wellformed), ("start_matches_robot", c_start),
                      ("goal_matches_target", c_goal), ("workspace", c_workspace), ("continuous_ik", c_ik),
                      ("joint_limits", c_limits), ("singularity", c_singular), ("collision", c_collision),
+                     *((("environment_collision", c_env),) if env is not None else ()),
                      ("timing", c_timing), ("joint_vel_acc", c_velacc), ("torque", c_torque)):
         run(kind, fn)
     # the dry run is only meaningful (and only performed) once every static check passed
@@ -427,7 +462,10 @@ def validate(ctx: PlanningContext, path, live_qpos, live_qvel, live_time: float,
         checks.append(Check("sim_rollout", "NOT_EVALUATED", "skipped: an earlier required check did not pass"))
     for c in checks:
         c.details = {k: _json(v) for k, v in c.details.items()}
+    extras = {"rollout": state.get("rollout"), "allow_unsafe": path.meta.get("allow_unsafe", False)}
+    if env is not None:
+        extras["required_extra"] = ["environment_collision"]
     return ValidationReport(uuid.uuid4().hex[:12], path.path_id, checks,
-                            Binding(path.fingerprint, q_now, ctx.model_sha, ctx.cfg_sha),
-                            state.get("traj"), time.time(), time.time() - t_start,
-                            {"rollout": state.get("rollout"), "allow_unsafe": path.meta.get("allow_unsafe", False)})
+                            Binding(path.fingerprint, q_now, ctx.model_sha, ctx.cfg_sha,
+                                    env.version if env is not None else ""),
+                            state.get("traj"), time.time(), time.time() - t_start, extras)

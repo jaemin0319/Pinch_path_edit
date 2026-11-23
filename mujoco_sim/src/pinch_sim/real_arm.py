@@ -75,7 +75,7 @@ def apply_profile(cfg: dict, arm: RealArm, profile: str | Path = PROFILE) -> dic
     return out
 
 
-def load_scene(cfg: dict) -> tuple[mujoco.MjModel, RobotIndex, str]:
+def load_scene(cfg: dict, edit_spec=None) -> tuple[mujoco.MjModel, RobotIndex, str]:
     """The generated scene for the real arm: HOME keyframe, mirrored desk and cameras, real joint ranges.
     The returned sha is the XML file's (the robot model is unchanged; the profile is in config_sha)."""
     path = ROOT / cfg["model"]["generated_scene"]
@@ -96,6 +96,8 @@ def load_scene(cfg: dict) -> tuple[mujoco.MjModel, RobotIndex, str]:
     q = np.array(m0.key("ready").qpos, float)
     q[jq] = np.asarray(real["home_q_rad"], float)
     spec.key("ready").qpos = q.tolist()
+    if edit_spec is not None:              # model.load_scene: obstacles / a test camera, in memory only
+        edit_spec(spec)
     m = spec.compile()
     idx = RobotIndex.from_model(m)
     lim = np.radians(np.asarray(real["limits_deg"], float))

@@ -96,16 +96,24 @@ class RobotIndex:
         )
 
 
-def load_scene(cfg: dict) -> tuple[mujoco.MjModel, RobotIndex, str]:
+def load_scene(cfg: dict, edit_spec=None) -> tuple[mujoco.MjModel, RobotIndex, str]:
     """Load the generated scene; returns (model, index, model_sha of the XML file). A config with the real-arm
-    profile (real_arm.apply_profile) gets the real arm's HOME, ranges and the mirrored desk (real_arm.load_scene)."""
+    profile (real_arm.apply_profile) gets the real arm's HOME, ranges and the mirrored desk (real_arm.load_scene).
+
+    edit_spec(spec): optional, adds things to the loaded MjSpec before it is compiled (a planning model with obstacles,
+    a simulated test camera / objects). The XML file is never written, so the returned sha stays the file's."""
     if cfg.get("real_arm"):
         from .real_arm import load_scene as load_real
-        return load_real(cfg)
+        return load_real(cfg, edit_spec)
     path = ROOT / cfg["model"]["generated_scene"]
     if not path.exists():
         raise FileNotFoundError(f"{path} missing: run `python -m pinch_sim.build_scene` first")
-    m = mujoco.MjModel.from_xml_path(str(path))
+    if edit_spec is None:
+        m = mujoco.MjModel.from_xml_path(str(path))
+    else:
+        spec = mujoco.MjSpec.from_file(str(path))
+        edit_spec(spec)
+        m = spec.compile()
     return m, RobotIndex.from_model(m), file_sha(path)
 
 

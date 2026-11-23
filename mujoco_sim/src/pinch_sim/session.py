@@ -159,6 +159,11 @@ class Session:
         # set by the app with --workspace-map (workspace_map.py): a precomputed map of where the TCP can be with the
         # tool down. Preview only (red segments while editing, one notice); validation still decides. None = off.
         self.workspace_map = None
+        # set with camera obstacles (obstacles.EnvironmentChecker): validation adds environment_collision and the
+        # report is bound to its scene version. None = only desk / plate / self collisions (the usual demo).
+        self.env = None
+        self.last_plan = None                 # detour.PlanResult of the last cmd_object_target
+        self._ws_before: int | None = None    # outside segments of the path when the current gesture began
         self._ws_cache: tuple = (None, None)  # (path fingerprint, PathWorkspace)
         self._ws_out = False                  # the current path had segments outside the map at the last update
         self._actor, self._request_id = "sim", ""
@@ -186,6 +191,34 @@ class Session:
                        f"{k}) - preview only, validation decides", "workspace", n_outside=r.n_outside,
                        first_index=k, where_m=where)
         self._ws_out = out
+
+    def _ws_outside(self, path) -> int | None:
+        """Outside segments of `path` against the workspace map (None: no map)."""
+        if self.workspace_map is None or path is None:
+            return None
+        return self.workspace_map.check_path(path.points_m).n_outside
+
+    def _ws_gesture_worse(self) -> int | None:
+        """With a workspace map: the outside segments of the gesture's preview if it ends with MORE of them than the
+        path had when the gesture began (so it must be reverted), else None."""
+        if self.workspace_map is None or self._ws_before is None or not self.edit.dragging:
+            return None
+        after = self._ws_outside(self.edit.current_path())
+        return after if after is not None and after > self._ws_before else None
+
+    def set_scene(self, env, why: str = "new camera scene") -> None:
+        """Camera obstacles (obstacles.EnvironmentChecker or None). A different scene drops any report: a PASS is bound
+        to the scene it was checked against."""
+        old = self.env.version if self.env is not None else ""
+        self.env = env
+        new = env.version if env is not None else ""
+        if new != old:
+            self._invalidate(why)
+            if self.state in ("PASSED", "VALIDATING"):
+                self.edit_mode = True
+                self._set("SELECTED", f"{why}: scene {old or 'none'} -> {new or 'none'}; validate again", "scene")
+            else:
+                self._emit(f"{why}: scene {old or 'none'} -> {new or 'none'}", "scene", scene_version=new)
 
     # ------------------------------------------------------------------ bookkeeping
     @contextmanager
@@ -443,6 +476,33 @@ class Session:
                        b + [0.0, 0.0, tc["work_height_m"]], b + [0.0, 0.0, tc["approach_height_m"]], DOWN.copy())
         self.target_label = "camera"
         ok = self._use_target(t, d, extra=f"camera object top {np.round(b, 3).tolist()} (world)", kind="new_target")
+        return ok, "" if ok else "NO_PATH"
+
+    def cmd_object_target(self, goal_p, d, planner, label: str = "object") -> tuple[bool, str]:
+        """Experimental (stages 3-4): the TCP goal above a camera object (scene_objects.goal_above) with a first path
+        around the camera obstacles for the whole arm (detour.Planner). That path is the base the user edits; the
+        validation (with environment_collision when self.env is set) still decides. No path -> HOLD, nothing moves."""
+        if self.state in ("EXECUTING", "VALIDATING"):
+            self._emit(f"object target ignored in {self.state}", "refused")
+            return False, "BUSY"
+        g = np.asarray(goal_p, float)
+        tc = self.cfg["target"]
+        t = TargetSpec(float(np.hypot(g[0], g[1])), theta_of(g[0], g[1], tc.get("front_y", 1.0)),
+                       np.array([g[0], g[1], 0.0]), g.copy(), g + [0.0, 0.0, planner.dc.approach_up_m], DOWN.copy())
+        self.last_plan = None
+
+        def build(st):
+            res = planner.plan(st.tcp, st.q_rad, g)
+            self.last_plan = res
+            if res.path is None:
+                raise PathGenerationError(f"no path around the camera obstacles: {res.reason}")
+            return res.path
+        self.target_label = label
+        ok = self._use_target(t, d, extra=f"object target '{label}' goal {np.round(g, 3).tolist()} (world)",
+                              kind="new_target", builder=build)
+        if ok:
+            self._emit(f"planned path: {self.last_plan.chosen} ({len(self.last_plan.candidates)} candidates, "
+                       f"{self.last_plan.elapsed_s:.1f} s)", "plan", plan=self.last_plan.summary())
         return ok, "" if ok else "NO_PATH"
 
     def cmd_fixed_target(self, r_m: float, theta_deg: float, d) -> bool:
@@ -710,7 +770,7 @@ class Session:
             return False
         self._invalidate("new validation")
         token = self._token
-        args = (self.ctx, self.path, d.qpos.copy(), d.qvel.copy(), float(d.time), self.goal)
+        args = (self.ctx, self.path, d.qpos.copy(), d.qvel.copy(), float(d.time), self.goal, self.env)
         self.edit_mode = False
         self.last_failures, self.fail_at_pct = [], None
         self._set("VALIDATING", "validating (12 required checks incl. dry rollout)", "validate_start")
@@ -773,6 +833,9 @@ class Session:
             out.append("model changed")
         if rep.binding.config_sha != config_sha(self.cfg):
             out.append("config changed")
+        scene = self.env.version if self.env is not None else ""
+        if rep.binding.scene_version != scene:
+            out.append(f"scene changed ({rep.binding.scene_version or 'none'} -> {scene or 'none'})")
         drift = float(np.max(np.abs(d.qpos[self.idx.qpos] - rep.binding.start_q_rad)))
         if drift > self.cfg["validation"]["approval_q_drift_rad"]:
             out.append(f"robot moved {drift:.4f} rad since validation")
@@ -896,6 +959,7 @@ class Session:
             return False
         self._drag_prev_pointed = None if self.pointed is None else self.pointed.copy()
         self._drag_owner = self._actor
+        self._ws_before = self._ws_outside(self.path)
         self.edit_mode = True
         if free:
             self._edited(f"dragging point {index} in 3-D (hand)", "edit_begin")
@@ -919,6 +983,14 @@ class Session:
 
     def edit_end(self) -> bool:
         if self.edit is None or not self.edit.dragging or self._foreign_drag():
+            return False
+        worse = self._ws_gesture_worse()
+        if worse is not None:
+            # released outside the workspace map: the gesture is undone, the path is what it was before it
+            self.edit.cancel()
+            self._ws_before = None
+            self._edited(f"edit reverted: {worse} segment(s) outside the workspace map at release - back to the path "
+                         "before this edit", "workspace_revert", outside=worse)
             return False
         p_end = self.edit.selected_point()
         kept = self.edit.end()
@@ -990,6 +1062,7 @@ class Session:
             return False, "BAD_DIRECTION", 0.0
         p0 = self.path.points_m[index].copy()
         delta = axes[direction] * float(dist_m)
+        self._ws_before = self._ws_outside(self.path)
         if not self.edit.begin(index, p0, free=True):
             self._emit(f"edit not started: {self.edit.message}", "refused")
             return False, "REFUSED", 0.0
@@ -1004,6 +1077,13 @@ class Session:
             self.edit.update(p0 + delta * scale)
             p1 = self.edit.selected_point()
         got = float(np.linalg.norm(p1 - p0)) if p1 is not None else 0.0
+        worse = self._ws_gesture_worse()
+        if worse is not None:
+            self.edit.cancel()
+            self._ws_before = None
+            self._edited(f"voice nudge reverted: {worse} segment(s) outside the workspace map - path unchanged",
+                         "workspace_revert", outside=worse, nudge=direction)
+            return False, "OUTSIDE_WORKSPACE", 0.0
         if got < 0.995 * float(dist_m):
             # cannot move it by exactly the asked distance (too close to a fixed end / over the limits):
             # change nothing rather than move it part of the way
