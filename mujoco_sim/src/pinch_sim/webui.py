@@ -29,7 +29,7 @@ import cv2
 import numpy as np
 
 STATIC_DIR = Path(__file__).resolve().parent / "web"
-KEYS = set("NSVYHXUROEGQC")         # C: save a colour + depth scene (only with --record-scenes)
+KEYS = set("NSVYHXUROEGQCF")        # C: save a colour + depth scene (--record-scenes), F: scan objects (--objects)
 MOUSE_KINDS = ("press", "move", "release", "cancel")
 ACTIONS = ("step", "run", "stop", "confirm_run", "answer", "undo", "redo", "reset", "viewport", "orbit")
 UI_COMMANDS = ("use_current_path", "resume", "edit_return", "return_reverse", "new_target", "save_paths",

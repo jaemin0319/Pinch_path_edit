@@ -23,8 +23,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .frames import DOWN
-from .paths import PathGenerationError, waypoint_path
+from .frames import DOWN, WORLD
+from .paths import CartesianPath, PathGenerationError, waypoint_path
 from .trajectory import time_path, track_ik
 
 
@@ -81,12 +81,12 @@ class Planner:
             r = self.col.check(q, clearance=False)
             if r.in_contact:
                 return {"ok": False, "why": f"contact {r.contacts[0][0]}-{r.contacts[0][1]} at t={timing.t_s[k]:.2f} s"}
-        need = self.env.clearance_m + self.dc.plan_margin_m
-        ok, worst, first = self.env.check_many(ik.q, stride=self.dc.ik_stride, clearance_m=need)
+        ok, worst, first = self.env.check_many(ik.q, stride=self.dc.ik_stride, extra_m=self.dc.plan_margin_m)
         if not ok:
             r = self.env.check(ik.q[first])
-            return {"ok": False, "why": f"{r.body} - {r.obstacle} {'contact' if r.contact else f'{r.min_dist_m * 1000:.1f} mm'}"
-                    f" at t={timing.t_s[first]:.2f} s", "body": r.body}
+            what = "contact" if r.contact else f"{r.slack_m * 1000:+.1f} mm from its clearance"
+            return {"ok": False, "why": f"{r.slack_body or r.body} - {r.slack_obstacle or r.obstacle} {what}"
+                    f" at t={timing.t_s[first]:.2f} s", "body": r.slack_body or r.body}
         return {"ok": True, "why": "", "min_dist_m": worst.min_dist_m, "body": worst.body, "obstacle": worst.obstacle,
                 "length_m": path.length_m, "duration_s": float(timing.t_s[-1]), "q_end": ik.q[-1]}
 
@@ -102,8 +102,7 @@ class Planner:
             r = self.kin.solve_ik(p, DOWN, q, q_ref=q)
             if r.pos_err_m > tol_p or r.axis_err_deg > tol_a or np.max(np.abs(r.q - q)) > 0.5 * step_m / 0.01:
                 return None
-            if self.col.check(r.q, clearance=False).in_contact or \
-                    not self.env.check(r.q).ok(self.env.clearance_m + self.dc.plan_margin_m):
+            if self.col.check(r.q, clearance=False).in_contact or not self.env.check(r.q).ok(self.dc.plan_margin_m):
                 return None
             q = r.q
         return q
@@ -143,11 +142,11 @@ class Planner:
         t0 = time.monotonic()
         goal = np.asarray(goal, float)
         rows, passing = [], []
-        if not self.env.check(q0).ok(self.env.clearance_m):
+        if not self.env.check(q0).ok():
             return PlanResult(None, "", "the robot's present pose is already within the clearance of an obstacle "
                               "(nothing is planned from there)", [], time.monotonic() - t0)
         r = self.kin.solve_ik(goal, DOWN, q0)
-        if r.pos_err_m <= self.ik_tol[0] and not self.env.check(r.q).ok(self.env.clearance_m):
+        if r.pos_err_m <= self.ik_tol[0] and not self.env.check(r.q).ok():
             return PlanResult(None, "", "the goal pose itself is too close to an obstacle (raise the standoff)", [],
                               time.monotonic() - t0)
         for name, wps in self.candidates(start, q0, goal):
@@ -236,3 +235,42 @@ class Planner:
         rows.append({"name": "rrt", "nodes": len(nodes_p), "waypoints": len(wps),
                      **{k_: v for k_, v in c.items() if k_ != "q_end"}})
         return (path if c["ok"] else None), "rrt"
+
+
+def concat_paths(legs: list, start_q) -> CartesianPath:
+    """One path through several legs (each starts where the one before ends): a stop at every leg's end."""
+    P, A, wp = [legs[0].points_m], [legs[0].tool_axis], list(legs[0].waypoint_index)
+    n = len(legs[0].points_m)
+    for leg in legs[1:]:
+        P.append(leg.points_m[1:])
+        A.append(leg.tool_axis[1:])
+        wp += [n - 1 + w for w in leg.waypoint_index[1:]]
+        n += len(leg.points_m) - 1
+    meta = {"planner": [leg.meta.get("planner", "") for leg in legs], "legs": len(legs)}
+    return CartesianPath(legs[0].path_id, "initial", WORLD, np.vstack(P), np.vstack(A), tuple(sorted(set(wp))),
+                         np.asarray(start_q, float).copy(), meta)
+
+
+def plan_route(planner: Planner, start, q0, goals) -> PlanResult:
+    """Through every goal in order (stopping at each: "A 찍고 B로"), ending at the last. Each leg is planned like
+    Planner.plan from where the one before ends (its IK solution), then the whole route is checked once more the way
+    validation will follow it."""
+    t0 = time.monotonic()
+    rows, legs, names = [], [], []
+    pose, q = start, np.asarray(q0, float)
+    for i, g in enumerate(goals):
+        res = planner.plan(pose, q, np.asarray(g, float))
+        rows += [dict(c, leg=i + 1) for c in res.candidates]
+        if res.path is None:
+            return PlanResult(None, "", f"leg {i + 1}: {res.reason}", rows, time.monotonic() - t0)
+        legs.append(res.path)
+        names.append(res.chosen)
+        q = track_ik(planner.kin, time_path(res.path, planner.cfg), q).q[-1]
+        pose = planner.kin.fk(q)
+    path = concat_paths(legs, q0) if len(legs) > 1 else legs[0]
+    if len(legs) > 1:
+        c = planner.quick_check(path, q0)
+        rows.append({"name": "route", **{k: v for k, v in c.items() if k != "q_end"}})
+        if not c["ok"]:
+            return PlanResult(None, "", f"whole route: {c['why']}", rows, time.monotonic() - t0)
+    return PlanResult(path, " + ".join(names), "", rows, time.monotonic() - t0)

@@ -163,6 +163,19 @@ class Session:
         # report is bound to its scene version. None = only desk / plate / self collisions (the usual demo).
         self.env = None
         self.last_plan = None                 # detour.PlanResult of the last cmd_object_target
+        # camera objects (real_objects.ObjectScanner, set by the app with --objects): the last scan and its state
+        self.objects = None                   # scene_objects.SceneSnapshot
+        self.objects_state, self.objects_error = "none", ""
+        self.object_scan = None               # () -> bool: the app starts a scan (camera pair -> Gemini)
+        self.object_pc = None                 # scene_objects.PerceptionConfig the scan used (standoff above a target)
+        self.route: dict | None = None        # the objects the current path goes through
+        self.route_state, self.route_error = "none", ""      # none / planning / ready / failed
+        self._route_job, self._route_request, self._route_result = None, None, None
+        # pre-validation (object routes): every new or edited path is validated in the background as soon as it
+        # rests, so "이대로 가자" runs a path that has passed at once. A pinch while it is checked drops the check.
+        self.prevalidate = False
+        self._pv_rev, self._pv_since = -1, 0.0
+        self.target_clearance_m = 0.005       # clearance kept to the objects a route goes to (the goal is above one)
         self._ws_before: int | None = None    # outside segments of the path when the current gesture began
         self._ws_cache: tuple = (None, None)  # (path fingerprint, PathWorkspace)
         self._ws_out = False                  # the current path had segments outside the map at the last update
@@ -504,6 +517,166 @@ class Session:
             self._emit(f"planned path: {self.last_plan.chosen} ({len(self.last_plan.candidates)} candidates, "
                        f"{self.last_plan.elapsed_s:.1f} s)", "plan", plan=self.last_plan.summary())
         return ok, "" if ok else "NO_PATH"
+
+    # ------------------------------------------------------------------ camera objects and routes over them
+    def set_objects(self, snapshot, error: str = "") -> None:
+        """A finished scan (the app, from real_objects.ObjectScanner). A failed one keeps the previous objects."""
+        if snapshot is None:
+            self.objects_state, self.objects_error = "failed", error or "scan failed"
+            self._emit(f"objects: scan failed ({self.objects_error})", "objects", ok=False)
+            return
+        self.objects, self.objects_state, self.objects_error = snapshot, "ready", error
+        listed = ", ".join(f"{o.oid} {o.label}" + ("" if o.status == "ok" else f" ({o.status})")
+                           for o in snapshot.objects if o.source == "gemini")
+        self._emit(f"objects: {len(snapshot.objects)} found (scene {snapshot.version}): {listed}", "objects", ok=True)
+
+    def objects_status(self) -> dict:
+        snap = self.objects
+        listed = [] if snap is None else [
+            {"id": o.oid, "label": o.label, "status": o.status,
+             "height_cm": None if o.top_centre is None else round(float(o.top_centre[2]) * 100, 1)}
+            for o in snap.objects if o.source == "gemini"]
+        return {"state": self.objects_state, "error": self.objects_error, "objects": listed,
+                "unknown_obstacles": 0 if snap is None else sum(o.source == "depth" for o in snap.objects),
+                "scene": "" if snap is None else snap.version}
+
+    def cmd_scan_objects(self) -> tuple[bool, str]:
+        """Key F / voice: look at the desk again (camera pair -> Gemini -> 3-D objects), in the background."""
+        if self.object_scan is None:
+            self._emit("object scan refused: no camera objects (--objects)", "refused")
+            return False, "NO_OBJECT_CAMERA"
+        if self.objects_state == "scanning":
+            return True, "ALREADY_SCANNING"
+        if not self.object_scan():
+            self._emit("object scan refused: no colour + depth pair of one moment", "refused")
+            return False, "NO_FRAME"
+        self.objects_state, self.objects_error = "scanning", ""
+        self._emit("objects: scanning the desk (Gemini)", "objects_scan")
+        return True, ""
+
+    def cmd_object_route(self, ids, d) -> tuple[bool, str]:
+        """Voice "A 찍고 B로 가줘": a path that stops object_pc.standoff_m above every object in `ids` in turn, ending
+        above the last, around all other camera obstacles for the whole arm (detour.plan_route), inside the workspace
+        map. Planned in a worker thread (own IK / collision data; the main loop keeps the real arm's link alive) and
+        installed by poll_route(); then edit mode on and pre-validation, so "이대로 가자" can run it at once."""
+        import threading
+        from .scene_objects import goal_above
+        if self.state == "EXECUTING" or (self.state == "VALIDATING" and not self.prevalidate):
+            self._emit(f"object route refused in {self.state}", "refused")
+            return False, "BUSY"
+        if self._route_job is not None and self._route_job.is_alive():
+            return False, "PLANNING"
+        snap = self.objects
+        if snap is None:
+            self._emit("object route refused: no objects yet (scan the desk first)", "refused")
+            return False, "NO_OBJECTS"
+        by_id = {o.oid: o for o in snap.objects}
+        ids = [str(i) for i in ids]
+        if not ids or any(i not in by_id for i in ids):
+            self._emit(f"object route refused: unknown object id in {ids}", "refused")
+            return False, "NO_SUCH_OBJECT"
+        if any(by_id[i].status != "ok" for i in ids):
+            self._emit("object route refused: a chosen object has no measured top", "refused")
+            return False, "OBJECT_NOT_MEASURED"
+        goals = [goal_above(by_id[i], self.object_pc) for i in ids]
+        boxes = []
+        for name, lo, hi in snap.boxes():
+            if name in ids:                    # a target: its measured top, not the inflated one (the goal is above)
+                hi = np.array([hi[0], hi[1], float(by_id[name].top_centre[2])])
+            boxes.append((name, lo, hi))
+        version = f"{snap.version}:{'>'.join(ids)}"
+        st = self.robot_state(d)
+        labels = [by_id[i].label for i in ids]
+        clearances = {i: self.target_clearance_m for i in ids}
+        cfg, m, idx, wmap = self.cfg, self.m, self.idx, self.workspace_map
+
+        def job():
+            from .collision import CollisionChecker
+            from .detour import Planner, plan_route
+            from .obstacles import EnvironmentChecker
+            try:
+                env = EnvironmentChecker(cfg, boxes, clearance_m=0.01, version=version, clearances=clearances)
+                planner = Planner(cfg, Kinematics(m, idx, cfg["ik"]), CollisionChecker(m, idx), env, wmap)
+                res = plan_route(planner, st.tcp, st.q_rad, goals)
+                self._route_result = {"res": res, "env": env, "up": planner.dc.approach_up_m}
+            except Exception as exc:          # noqa: BLE001 - reported as a failed plan
+                self._route_result = {"res": None, "error": f"{type(exc).__name__}: {exc}"}
+        self.route_state, self.route_error = "planning", ""
+        self._route_request = {"ids": ids, "labels": labels, "goals": goals, "q0": st.q_rad.copy()}
+        self._route_result = None
+        self._route_job = threading.Thread(target=job, name="object-route", daemon=True)
+        self._route_job.start()
+        self._emit(f"planning a route over {' -> '.join(f'{i} {lab}' for i, lab in zip(ids, labels))}", "plan_start")
+        return True, "PLANNING"
+
+    def poll_route(self, d) -> None:
+        """Main loop: install a finished route plan (or report why there is none)."""
+        r = self._route_result
+        if r is None or self._route_request is None:
+            return
+        self._route_result = None
+        req, self._route_request = self._route_request, None
+        res = r.get("res")
+        if res is None or res.path is None:
+            self.route_state = "failed"
+            self.route_error = r.get("error") or (res.reason if res is not None else "no plan")
+            self.last_plan = res
+            self._emit(f"object route: no path ({self.route_error})", "plan", ok=False)
+            return
+        if self.state in ("EXECUTING",) or float(np.max(np.abs(d.qpos[self.idx.qpos] - req["q0"]))) > 0.01:
+            self.route_state, self.route_error = "failed", "the robot moved while the route was planned"
+            self._emit(f"object route dropped: {self.route_error}", "plan", ok=False)
+            return
+        self.last_plan = res
+        self.set_scene(r["env"], "object route")
+        g = req["goals"][-1]
+        tc = self.cfg["target"]
+        t = TargetSpec(float(np.hypot(g[0], g[1])), theta_of(g[0], g[1], tc.get("front_y", 1.0)),
+                       np.array([g[0], g[1], 0.0]), g.copy(), g + [0.0, 0.0, r["up"]], DOWN.copy())
+        path, q0 = res.path, req["q0"]
+
+        def build(st_):
+            if float(np.max(np.abs(st_.q_rad - q0))) > 0.01:
+                raise PathGenerationError("the robot moved since the route was planned: ask for the route again")
+            return path
+        self.target_label = "objects"
+        self.prevalidate = True
+        text = " -> ".join(f"{i} {lab}" for i, lab in zip(req["ids"], req["labels"]))
+        if not self._use_target(t, d, extra=f"object route {text}", kind="new_target", builder=build):
+            self.route_state, self.route_error = "failed", self.message
+            return
+        self.route = {"ids": req["ids"], "labels": req["labels"], "goals_m": [np.round(x, 4).tolist() for x in req["goals"]],
+                      "plan": res.chosen}
+        self.route_state, self.route_error = "ready", ""
+        self._emit(f"planned route {text}: {res.chosen} ({len(res.candidates)} candidates, {res.elapsed_s:.1f} s)",
+                   "plan", ok=True, plan=res.summary(), route=self.route)
+        self.set_edit_mode(True, "object route")
+
+    def _yield_prevalidation(self) -> None:
+        """An edit while the path is being pre-validated: drop that check (the edited path gets its own)."""
+        if self.prevalidate and self.state in ("VALIDATING", "SELECTED"):
+            self._invalidate("edited while the path was being checked")
+            self._set("GENERATED", "pre-validation dropped: the path is being edited", "prevalidate_cancel")
+
+    def maybe_prevalidate(self, d) -> None:
+        """Every main-loop pass: validate a resting new / edited path in the background (object routes only)."""
+        if not self.prevalidate or self.state != "GENERATED" or self.path is None:
+            return
+        if self.edit is not None and self.edit.dragging:
+            return
+        if self.real_arm is not None and self.real_arm.gate():
+            return                              # not armed / no link: V would be refused; try again when armed
+        now = time.monotonic()
+        if self.rev != self._pv_rev:
+            self._pv_rev, self._pv_since = self.rev, now
+            return
+        if now - self._pv_since < 0.4:
+            return
+        keep = self.edit_mode
+        if self.cmd_select():
+            self.cmd_validate(d)
+        self.edit_mode = keep                  # the pinch stays on while it is checked
+        self._pv_rev = self.rev
 
     def cmd_fixed_target(self, r_m: float, theta_deg: float, d) -> bool:
         if self.state in ("EXECUTING", "VALIDATING"):
@@ -923,7 +1096,9 @@ class Session:
         """Called every frame: deliver validation results, start a booked voice auto-run, and drop a PASSED
         report when the robot drifted (e.g. pushed in the viewer)."""
         self.poll()
+        self.poll_route(d)
         self._maybe_auto_run(d)
+        self.maybe_prevalidate(d)
         if self.stations:
             self._at_base = self.at_base(d)
         if self.state == "PASSED" and self.report is not None:
@@ -950,6 +1125,7 @@ class Session:
 
     def edit_begin(self, index: int, control_point, free: bool = False) -> bool:
         """free=False: the point moves on its vertical line (mouse, 2-D hand). free=True: in 3-D (pinch + depth)."""
+        self._yield_prevalidation()
         ok, why = self.can_edit()
         if not ok:
             self._emit(f"edit refused: {why}", "refused")
@@ -1051,6 +1227,7 @@ class Session:
         constraint: the requested 3-D delta is applied at the point, neighbours follow smoothly.
         moved_m is the measured displacement of that point (endpoint protection / limits may shorten it).
         """
+        self._yield_prevalidation()
         ok, why = self.can_edit()
         if not ok:
             self._emit(f"edit refused: {why}", "refused")
@@ -1104,6 +1281,7 @@ class Session:
         return kept, ("" if kept else "NO_CHANGE"), moved
 
     def _edit_history(self, name: str) -> bool:
+        self._yield_prevalidation()
         ok, why = self.can_edit()
         if not ok or self.edit.dragging:
             self._emit(f"{name} refused: {why or 'release the drag first'}", "refused")
@@ -1183,6 +1361,11 @@ class Session:
                "target": None if t is None else {"label": self.target_label, "r_m": round(float(t.r_m), 4),
                                                   "theta_deg": round(float(np.degrees(t.theta_rad)), 2)},
                "report": None, "last_run": None}
+        out["prevalidate"] = self.prevalidate
+        if self.object_scan is not None or self.objects is not None:
+            out["objects"] = self.objects_status()
+            out["route"] = self.route
+            out["route_state"], out["route_error"] = self.route_state, self.route_error[:160]
         if self.stations:
             out["stations"] = self.stations_status()
             out["stations"]["at_base"] = self._at_base
@@ -1202,7 +1385,7 @@ class Session:
         key = key.upper()
         {"N": lambda: self.cmd_new_target(d), "S": self.cmd_select, "V": lambda: self.cmd_validate(d),
          "Y": lambda: self.cmd_approve(d), "H": lambda: self.cmd_return(d), "E": self.toggle_edit_mode,
-         "G": lambda: self.cmd_vision_target(d),
+         "G": lambda: self.cmd_vision_target(d), "F": self.cmd_scan_objects,
          "X": lambda: self.cmd_cancel(d), "U": lambda: self._edit_history("undo"),
          "R": lambda: self._edit_history("redo"), "O": lambda: self._edit_history("reset")}.get(key, lambda: None)()
 

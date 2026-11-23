@@ -358,14 +358,16 @@ def validate(ctx: PlanningContext, path, live_qpos, live_qvel, live_time: float,
         _, qq, _, _ = state["dense"]
         ok, worst, bad = env.check_many(qq, stride=2)
         det = {"min_dist_m": worst.min_dist_m, "body": worst.body, "obstacle": worst.obstacle,
-               "per_body_m": worst.per_body, "clearance_m": env.clearance_m, "scene_version": env.version,
-               "obstacles": len(env.obs), "samples": len(qq)}
+               "per_body_m": worst.per_body, "clearance_m": env.clearance_m, "clearances_m": env.clearances,
+               "slack_m": worst.slack_m, "scene_version": env.version, "obstacles": len(env.obs), "samples": len(qq)}
         if not ok:
             r = env.check(qq[bad])
-            what = "contact" if r.contact else f"{r.min_dist_m * 1000:.1f} mm < {env.clearance_m * 1000:.0f} mm"
+            need = env.clearances.get(r.slack_obstacle, env.clearance_m)
+            what = "contact" if r.contact else f"{r.slack_m * 1000 + need * 1000:.1f} mm < {need * 1000:.0f} mm"
             low = "contact" if worst.contact else f"{worst.min_dist_m * 1000:.1f} mm"
-            return Check("environment_collision", "FAIL", f"{r.body} - {r.obstacle}: {what} (first); closest {low} "
-                         f"({worst.body} - {worst.obstacle})", int(bad), dict(det, body=r.body, obstacle=r.obstacle))
+            return Check("environment_collision", "FAIL", f"{r.slack_body} - {r.slack_obstacle}: {what} (first); closest "
+                         f"{low} ({worst.body} - {worst.obstacle})", int(bad),
+                         dict(det, body=r.slack_body, obstacle=r.slack_obstacle))
         return Check("environment_collision", "PASS", f"{len(env.obs)} obstacles; min {worst.min_dist_m * 1000:.1f} mm "
                      f"({worst.body} - {worst.obstacle}), clearance {env.clearance_m * 1000:.0f} mm", details=det)
 

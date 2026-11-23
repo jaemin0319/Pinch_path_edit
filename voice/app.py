@@ -54,8 +54,8 @@ async def run(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     if args.prompt:
         cfg.prompt_path = args.prompt.resolve()
-    elif args.sim is not None:  # 시뮬레이터용 지시문 (v8: v7 + 시연 지점 S·B·C)
-        cfg.prompt_path = (Path(__file__).parent / 'prompts' / 'system_v8.md').resolve()
+    elif args.sim is not None:  # 시뮬레이터용 지시문 (v9: v8 + 카메라 물체 경로)
+        cfg.prompt_path = (Path(__file__).parent / 'prompts' / 'system_v9.md').resolve()
     if args.mic:
         cfg.mic = args.mic
     old = old_voice_processes()

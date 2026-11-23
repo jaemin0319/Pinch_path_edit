@@ -182,9 +182,9 @@ def _body_box(scene, q, body, half=0.02):
 def test_a_link_inside_an_obstacle_is_caught_by_name(scene, cfg, q_ready):
     env = EnvironmentChecker(cfg, [_body_box(scene, q_ready, "r_a__2__1")], clearance_m=0.01)
     r = env.check(q_ready)
-    assert not r.ok(0.01) and r.body != "housing_1"
+    assert not r.ok() and r.body != "housing_1"
     far = EnvironmentChecker(cfg, [("far", [-0.40, -0.40, 0.0], [-0.35, -0.35, 0.10])], clearance_m=0.01)
-    assert far.check(q_ready).ok(0.01)
+    assert far.check(q_ready).ok()
 
 
 @pytest.fixture
@@ -203,7 +203,7 @@ def blocked(scene, cfg, data):
         pl = Planner(cfg, s.kin, s.col, env)
         q_goal = s.kin.solve_ik(goal, DOWN, s.q_ready).q
         name, wps = next(pl.candidates(start, s.q_ready, goal))
-        if env.check(q_goal).ok(0.01) and not pl.quick_check(pl._path(name, start, s.q_ready, wps), s.q_ready)["ok"]:
+        if env.check(q_goal).ok() and not pl.quick_check(pl._path(name, start, s.q_ready, wps), s.q_ready)["ok"]:
             return s, env, goal
     pytest.fail("no blocking box height found")
 
@@ -340,3 +340,112 @@ def test_a_429_is_logged_with_its_quota_and_retry(tmp_path, monkeypatch):
     line = json.loads(log.read_text().splitlines()[-1])
     assert line["status"] == 429 and line["retry_s"] == 16228.0 and line["limit"] == "20"
     assert line["quota_id"].startswith("GenerateRequestsPerDay") and "test-key" not in log.read_text()
+
+
+# ------------------------------------------------------------------------------------------ object routes (real-arm flow)
+from pinch_sim.scene_objects import SceneObject, SceneSnapshot  # noqa: E402
+
+
+def _obj(oid, label, xy, top, half=0.03):
+    return SceneObject(oid, label, "gemini", "ok", 500, 0.9, np.array([xy[0], xy[1], top]),
+                       np.array([xy[0] - half - 0.02, xy[1] - half - 0.02, 0.0]),
+                       np.array([xy[0] + half + 0.02, xy[1] + half + 0.02, top + 0.01]), 900, "polygon_yx")
+
+
+@pytest.fixture
+def route_session(scene, cfg, data):
+    m, idx, sha = scene
+    s = Session(m, idx, sha, cfg, data, threaded=False)
+    s.objects = SceneSnapshot([_obj("g0", "green bottle", (0.12, 0.24), 0.08), _obj("g1", "red cube", (-0.10, 0.27), 0.03),
+                               _obj("g2", "yellow tape", (0.0, 0.33), 0.05)], "test", 0.0)
+    s.objects_state = "ready"
+    s.object_pc = PerceptionConfig(standoff_m=0.01)
+    return s
+
+
+def _plan(s, d, ids):
+    ok, code = s.cmd_object_route(ids, d)
+    assert ok and code == "PLANNING" and s.route_state == "planning"
+    s._route_job.join(60)
+    s.watch(d)                                                   # poll_route installs it
+    return s
+
+
+def test_a_route_stops_1cm_above_each_object_and_is_prevalidated(route_session, data):
+    s = _plan(route_session, data, ["g0", "g1"])
+    assert s.route_state == "ready" and s.state == "GENERATED" and s.edit_mode and s.prevalidate
+    P, wp = s.path.points_m, s.path.waypoint_index
+    stops = [P[k] for k in wp]
+    for oid in ("g0", "g1"):
+        o = next(x for x in s.objects.objects if x.oid == oid)
+        assert min(np.linalg.norm(st - (o.top_centre + [0, 0, 0.01])) for st in stops) < 1e-3, oid
+    assert np.linalg.norm(P[-1] - (s.objects.objects[1].top_centre + [0, 0, 0.01])) < 1e-6
+    for _ in range(3):                                           # rests 0.4 s -> validated in the background
+        s.watch(data)
+        s._pv_since -= 1.0
+    s.watch(data)
+    assert s.state == "PASSED", s.report.blocking() if s.report else s.message
+    assert s.report.summary() == "PASS 13/13" and s.edit_mode               # the pinch stays on
+    env_c = next(c for c in s.report.checks if c.kind == "environment_collision")
+    assert env_c.details["clearances_m"]["g0"] == 0.005 and env_c.details["clearance_m"] == 0.01
+    from pinch_sim.voice_gateway import Dispatcher
+    res = Dispatcher().handle(s, data, {"v": 1, "type": "command", "command": "use_current_path", "request_id": "go1",
+                                        "expected_rev": s.rev, "auto_run": True})
+    assert res["accepted"] and s.state == "EXECUTING"                        # "이대로 가자": no question, at once
+
+
+def test_an_edit_during_prevalidation_drops_the_check_and_edits(scene, cfg, data):
+    m, idx, sha = scene
+    s = Session(m, idx, sha, cfg, data, threaded=True)
+    s.objects = SceneSnapshot([_obj("g0", "green bottle", (0.12, 0.24), 0.08)], "test", 0.0)
+    s.objects_state, s.object_pc = "ready", PerceptionConfig(standoff_m=0.01)
+    _plan(s, data, ["g0"])
+    s.cmd_select()
+    s.cmd_validate(data)
+    assert s.state == "VALIDATING"
+    k = len(s.path.points_m) // 2
+    assert s.edit_begin(k, s.path.points_m[k].copy(), free=True)            # a pinch: the check is dropped
+    assert s.state == "GENERATED" and s.report is None and s.edit.dragging
+    s.edit_cancel()
+    s.close()
+
+
+def test_route_refusals(route_session, data):
+    s = route_session
+    assert s.cmd_object_route(["nope"], data) == (False, "NO_SUCH_OBJECT")
+    s.objects.objects[2].status = "flat"
+    assert s.cmd_object_route(["g2"], data) == (False, "OBJECT_NOT_MEASURED")
+    s.objects = None
+    assert s.cmd_object_route(["g0"], data) == (False, "NO_OBJECTS")
+
+
+def test_colour_masks_reach_the_depth_grid_through_the_registration(sim):
+    """A pac_vision camera made from the simulated one (no RGB->depth offset): a mask moved onto the depth grid is
+    the same object."""
+    import sys
+    from pinch_sim.model import ROOT
+    from pinch_sim.pac_calib import PacVisionCamera
+    from pinch_sim.canvas import world_to_cal
+    from pinch_sim.real_objects import to_depth_grid
+    sys.path.insert(0, str(ROOT.parent / "pac_vision" / "src"))
+    from pac_vision.cam2base import Cam2Base, CameraModel as PacCam
+    w = sim["w"]
+    K = w.cam.K
+    pcam = PacCam(fx=K[0, 0], fy=K[1, 1], cx=K[0, 2], cy=K[1, 2], width=w.cam.width, height=w.cam.height,
+                  z_offset_m=0.0, min_m=0.3, max_m=4.0, rgb_width=w.cam.width, rgb_height=w.cam.height, sx=1.0, sy=1.0,
+                  dx_coef=(0.0, 0.0, 0.0, 0.0), dy_coef=(0.0, 0.0, 0.0, 0.0))
+    b = np.asarray(world_to_cal(np.zeros(3)), float).reshape(3)
+    A = np.column_stack([np.asarray(world_to_cal(e), float).reshape(3) - b for e in np.eye(3)])
+    R_wc = w.cam.R_cw.T                                   # optical -> world
+    R = A @ R_wc                                          # optical -> base
+    t = A @ w.cam.center_world + b
+    conv = Cam2Base(R, t, pcam)
+    rgb_cam = PacVisionCamera(conv, w.cam.width, w.cam.height)
+    P, valid = PinholeDeprojector(w.cam).points(sim["depth"])
+    o = sim["objs"][0]
+    truth = sim["truth"][o.name]
+    moved = to_depth_grid([SegObject(o.label(), (0, 0, 1, 1), truth, "polygon_yx")], P, valid, rgb_cam, conv,
+                          erode_px=0)[0]
+    both = (moved.mask & truth).sum()
+    assert both / max(truth[valid].sum(), 1) > 0.95 and (moved.mask & ~truth).sum() < 0.05 * truth.sum()
+    assert moved.rgb_area == truth.sum() and moved.desk_xy is not None

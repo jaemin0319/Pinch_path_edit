@@ -69,6 +69,8 @@ class SegObject:
     mask: np.ndarray                     # (H, W) bool, full image (for "box" / "*_partial": the whole box)
     mask_format: str                     # "png" | "polygon_yx" | "polygon_xy" | "box" | "polygon_.._partial"
     hint: np.ndarray | None = None       # partial polygon inside the box (its blob is chosen downstream)
+    rgb_area: int = 0                    # set when the mask was moved onto another pixel grid (the depth image):
+    desk_xy: tuple | None = None         #   the colour mask's area, and its x, y range on the desk plane (world)
 
     @property
     def area(self) -> int:

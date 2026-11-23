@@ -36,9 +36,9 @@ PROTOCOL = 1
 # commands whose request must name the state revision it was decided on (stale answers are refused)
 REV_CHECKED = ("start_edit", "continue_edit", "undo_last_edit", "reset_to_original", "use_current_path",
                "new_target", "return_home", "move_point", "redo_last_edit", "return_reverse", "edit_return", "resume",
-               "vision_target", "station_target")
+               "vision_target", "station_target", "object_route")
 # no revision check: always safe / read-only / link bookkeeping
-UNCHECKED = ("stop", "status", "cancel_auto_run", "save_paths")
+UNCHECKED = ("stop", "status", "cancel_auto_run", "save_paths", "scan_objects")
 COMMANDS = REV_CHECKED + UNCHECKED
 DIRECTIONS = ("up", "down", "left", "right", "toward_me", "away")
 MAX_MOVE_CM = 15.0
@@ -46,7 +46,8 @@ SAVE_DIR = Path(__file__).resolve().parents[2] / "saved_paths"   # mujoco_sim/sa
 # Session event kinds forwarded to the voice process
 FORWARDED = ("state", "point_select", "back_to_edit", "paths_saved", "new_target", "return_path", "select", "validate_start", "validation", "execution_start",
              "execution_end", "cancel", "regenerated", "edit_begin", "edit_end", "edit_cancel", "undo", "redo",
-             "reset", "edit_mode", "auto_run_armed", "auto_run_cancelled", "calib", "hand_refused", "stations_ready")
+             "reset", "edit_mode", "auto_run_armed", "auto_run_cancelled", "calib", "hand_refused", "stations_ready",
+             "objects", "plan", "plan_start")
 
 
 def _clean(text, limit: int) -> str:
@@ -113,6 +114,18 @@ class Dispatcher:
             if cmd == "stop":
                 what = s.cmd_cancel(d)
                 return bool(what), "NOTHING_TO_STOP", what
+            if cmd == "scan_objects":
+                # camera objects (--objects): look at the desk again; the result arrives later in status["objects"]
+                ok, code = s.cmd_scan_objects()
+                return ok, code, s.objects_status() if hasattr(s, "objects_status") else ""
+            if cmd == "object_route":
+                ids = req.get("object_ids")
+                if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids) or len(ids) > 4:
+                    return False, "BAD_OBJECTS", str(ids)[:80]
+                if dragging:
+                    return False, "DRAG_ACTIVE", "release the drag first"
+                ok, code = s.cmd_object_route(ids, d)      # planned in the background: see status route_state
+                return ok, code, {"route_state": s.route_state} if ok else s.message
             if dragging:
                 return False, "DRAG_ACTIVE", "release the drag first"
             if cmd in ("start_edit", "continue_edit"):
@@ -258,7 +271,7 @@ class Dispatcher:
 def event_message(session, ev) -> dict:
     return {"v": PROTOCOL, "type": "event", "kind": ev.kind, "message": ev.message, "state": ev.state,
             "rev": ev.rev, "actor": ev.actor, "request_id": ev.request_id,
-            "data": {k: v for k, v in ev.data.items() if k in ("kept", "edits", "on", "auto_request_id", "reason", "next", "which", "file", "calib")},
+            "data": {k: v for k, v in ev.data.items() if k in ("kept", "edits", "on", "auto_request_id", "reason", "next", "which", "file", "calib", "ok", "route")},
             "status": session.status()}
 
 

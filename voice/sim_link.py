@@ -70,6 +70,9 @@ ARM_SAY = {   # 실물 팔(pinch_sim --real-arm)이 검증·이동을 받지 않
 MOVE_START = '이동을 시작할게요.'
 PASSED_MOVE = '검증을 통과했어요. 이동을 시작할게요.'
 PASSED_WAIT = '검증을 통과했어요. Y 버튼을 누르면 이동해요.'
+ROUTE_READY = '물체를 피해 가는 경로를 만들었어요. 손으로 고칠 수 있고, 이대로 가자라고 하면 바로 움직여요.'
+OBJECT_SCAN_TIMEOUT_S = 40.0
+ROUTE_PLAN_TIMEOUT_S = 60.0
 BACK_TO_EDIT = '시작한 자리로 돌아왔어요. 경로를 더 고치거나 수정 완료라고 말씀해 주세요.'
 HAND_EDITED = '경로를 수정했어요.'
 HAND_EDIT_QUIET_S = 1.0   # 손(마우스·핀치)으로 고친 뒤 이 시간 동안 또 고치지 않으면 한 번만 알린다
@@ -276,8 +279,14 @@ class SimEditor:
         # 직전 말 수정의 단계는 수정 기록이 바뀔 때만 잊는다. 멈춤·이동·수정 완료 뒤 같은 길의 수정으로
         # 돌아오면(back_to_edit) "조금만 더"가 그 수정을 이어서 조절해야 하기 때문이다.
         if name in ('undo_edit', 'reset_edit', 'new_target', 'edit_return_path', 'set_target_from_camera',
-                    'go_to_station'):
+                    'go_to_station', 'go_via_objects'):
             self.ladder.forget()
+        if name == 'find_objects':
+            return self._find_objects()
+        if name == 'go_via_objects':
+            return self._go_via_objects(args.get('object_ids'))
+        if name == 'go_now':
+            return self._go_now()
         if name == 'go_to_station':
             return self._go_to_station(args.get('station'))
         if name == 'set_target_from_camera':
@@ -304,6 +313,63 @@ class SimEditor:
         if not res.get('accepted'):
             return self._refusal(res)
         return {'status': 'applied'}
+
+    def _wait_status(self, key: str, done: tuple, timeout_s: float) -> dict:
+        """Poll the simulator's status until status[key]['state'] / status[key] is one of `done`."""
+        end = time.time() + timeout_s
+        while time.time() < end:
+            st = self._command('status').get('status') or {}
+            val = st.get(key)
+            state = val.get('state') if isinstance(val, dict) else val
+            if state in done:
+                return st
+            time.sleep(0.5)
+        return {}
+
+    def _find_objects(self) -> dict[str, Any]:
+        """카메라로 책상을 다시 본다 (시뮬레이터의 Gemini 스캔, 백그라운드). 끝날 때까지 기다려 물체 목록을 준다."""
+        res = self._command('scan_objects')
+        if not res.get('accepted'):
+            return {'status': 'failed', 'reason': str(res.get('reason_code', 'refused')).lower()}
+        st = self._wait_status('objects', ('ready', 'failed'), OBJECT_SCAN_TIMEOUT_S)
+        objs = st.get('objects') or {}
+        if not st:
+            return {'status': 'failed', 'reason': 'scan_timeout'}
+        if objs.get('state') == 'failed':
+            return {'status': 'failed', 'reason': 'scan_failed'}
+        return {'status': 'applied', 'objects': objs.get('objects', []),
+                'unknown_obstacles': objs.get('unknown_obstacles', 0)}
+
+    def _go_via_objects(self, ids) -> dict[str, Any]:
+        """물체를 차례로 찍고 마지막 물체로 가는 경로 (시뮬레이터가 다른 물체를 피해 계획, 백그라운드)."""
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+            return {'status': 'error', 'reason': 'bad_objects'}
+        res = self._command_fresh('object_route', object_ids=ids)
+        if not res.get('accepted'):
+            code = str(res.get('reason_code', 'refused'))
+            if code in ('NO_OBJECTS', 'NO_SUCH_OBJECT', 'OBJECT_NOT_MEASURED', 'PLANNING', 'BAD_OBJECTS'):
+                return {'status': 'failed', 'reason': code.lower()}
+            return self._refusal(res)
+        st = self._wait_status('route_state', ('ready', 'failed'), ROUTE_PLAN_TIMEOUT_S)
+        if not st:
+            return {'status': 'failed', 'reason': 'plan_timeout'}
+        if st.get('route_state') == 'failed':
+            return {'status': 'failed', 'reason': 'no_path', 'detail': str(st.get('route_error', ''))[:120]}
+        labels = ((st.get('route') or {}).get('labels')) or ids
+        return {'status': 'applied', 'route': labels, 'edit_mode': bool(st.get('edit_mode')), 'say': ROUTE_READY}
+
+    def _go_now(self) -> dict[str, Any]:
+        """"이대로 가자": 묻지 않는다. 미리 검증을 통과한 경로면 바로 움직이고, 검증 중이면 통과하는 순간 움직인다."""
+        if self._hand_timer is not None:
+            self._hand_timer.cancel()
+        res = self._command('use_current_path', auto_run=True)
+        if not res.get('accepted'):
+            if res.get('reason_code') == 'STALE_REVISION':
+                return {'status': 'failed', 'reason': 'path_changed'}
+            return self._refusal(res)
+        if (res.get('status') or {}).get('state') == 'EXECUTING':
+            return {'status': 'moving'}
+        return {'status': 'validating', 'next': 'moves_if_passed'}
 
     def _go_to_station(self, station) -> dict[str, Any]:
         """시연: S에서 B / C까지 직선 경로를 그리고 수정 모드를 켠다 (시뮬레이터가 켠 뒤에만 안내한다)."""
@@ -488,8 +554,9 @@ def _announcement(ev: dict) -> str:
     status = ev.get('status') or {}
     if kind == 'validation':
         if ev.get('state') == 'PASSED':
-            # 수정 완료·계속 가·돌아가처럼 자동 실행이 예약된 검증이면 실행 시작 알림으로 한 번만 말한다
-            return '' if status.get('auto_run') else PASSED_WAIT
+            # 수정 완료·계속 가·돌아가처럼 자동 실행이 예약된 검증이면 실행 시작 알림으로 한 번만 말한다.
+            # 물체 경로의 미리 검증(prevalidate)은 고칠 때마다 돌므로 통과는 말하지 않는다 (화면에 보인다)
+            return '' if status.get('auto_run') or status.get('prevalidate') else PASSED_WAIT
         # 실패 항목은 이벤트 data가 아니라 상태(status.report)에 들어 있다
         failed = ((status.get('report') or {}).get('failed_kinds') or [])
         reason = FAIL_REASON.get(failed[0], '') if failed else ''

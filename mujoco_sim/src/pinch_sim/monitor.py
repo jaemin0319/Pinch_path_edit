@@ -99,6 +99,31 @@ def draw_overlay_2d(img: np.ndarray, cam: CameraModel, ov: Overlay, line_px: int
     """
     if minimal:
         ov = replace(ov, floor_point=None, approach=None, tcp_goal=None, goal_axis=None, tcp=None)
+    obj_bgr = {"target": (0, 140, 255), "object": (0, 215, 255), "flat": (255, 200, 150), "failed": (60, 60, 255),
+               "unknown": (170, 170, 170)}
+    for lo, hi, label, kind in ov.objects:        # camera objects: wire boxes, names over the named ones
+        lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+        corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+        uv, front = cam.project(corners)
+        if not front.all():
+            continue
+        col = obj_bgr.get(kind, obj_bgr["unknown"])
+        for i in range(8):
+            for j in range(i + 1, 8):
+                if bin(i ^ j).count("1") == 1:
+                    cv2.line(img, _pt(uv[i]), _pt(uv[j]), col, 1, cv2.LINE_AA, SHIFT)
+        if label:
+            top = cam.project(np.array([[(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, hi[2]]]))[0][0]
+            org = (int(top[0]) - 30, int(top[1]) - 8)
+            cv2.putText(img, label[:22], org, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(img, label[:22], org, cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1, cv2.LINE_AA)
+    for k, g in enumerate(ov.route_goals):        # where the gripper tip stops above each object of the route
+        c = _dot(img, cam, g, 6, (255, 255, 0))
+        if c is not None:
+            cv2.putText(img, str(k + 1), (int(c[0]) + 8, int(c[1]) + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3,
+                        cv2.LINE_AA)
+            cv2.putText(img, str(k + 1), (int(c[0]) + 8, int(c[1]) + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                        (255, 255, 0), 1, cv2.LINE_AA)
     if ov.floor_point is not None:                           # floor marker: projected circle on z = 0
         a = np.linspace(0, 2 * np.pi, 32)
         ring = ov.floor_point + 0.022 * np.column_stack([np.cos(a), np.sin(a), np.zeros_like(a)])

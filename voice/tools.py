@@ -88,6 +88,21 @@ DECLARATIONS = [
      'description': '앱이 "검증 후 이동할까요?"라고 물었을 때 그렇다고 답하면 부른다. 지금 경로를 검증하고, 통과하면 '
                     '바로 그 경로로 움직인다. 실패하면 실패한 곳을 보여 주고 수정 모드로 돌아간다. '
                     '예(그 질문의 답): "어", "응", "네", "그래", "좋아", "해 줘", "가자"'},
+    {'name': 'find_objects',
+     'description': '카메라로 책상 위 물체를 다시 찾는다(Gemini, 5~10초 걸림). 결과 objects의 id, 영어 이름(label), '
+                    '높이(height_cm)로 사용자가 말한 물체를 고른다. 예: "물체 찾아 줘", "뭐가 있는지 봐 줘", "다시 찾아 봐", '
+                    '"물체 옮겼어"'},
+    {'name': 'go_via_objects',
+     'description': '물체를 찍고(그 물체 1cm 위까지 갔다가) 다음 물체로 가는 경로를 만든다. 다른 물체는 팔 전체가 피하고, '
+                    '경로는 자동으로 검증된다. 경로만 만들고 움직이지 않는다(손과 말로 고칠 수 있다). '
+                    '예: "음료수통 찍고 빨간 큐브로 가줘" → object_ids [음료수통 id, 빨간 큐브 id], "테이프로 가줘" → [테이프 id]',
+     'parameters': {'type': 'OBJECT', 'properties': {
+         'object_ids': {'type': 'ARRAY', 'items': {'type': 'STRING'},
+                        'description': '들를 순서대로 find_objects 결과의 id (예: ["g1", "g3"]). 마지막이 도착지'},
+     }, 'required': ['object_ids']}},
+    {'name': 'go_now',
+     'description': '지금 경로로 묻지 않고 바로 움직인다. 물체 경로는 만들거나 고칠 때마다 자동으로 검증되므로 다시 묻지 않는다. '
+                    '예: "이대로 가자", "이대로 가", "바로 가", "출발해"'},
 ]
 NAMES = {d['name'] for d in DECLARATIONS}
 EDIT_FUNCTIONS = {'move_here', 'move_region'}

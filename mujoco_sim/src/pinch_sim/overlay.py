@@ -43,6 +43,9 @@ class Overlay:
     peak: np.ndarray | None = None          # highest point of the coloured part (edit phase only), world m
     stations: list = field(default_factory=list)   # demo stations: [(floor xyz, target xyz, rgba)] (stations.py)
     outside: np.ndarray | None = None       # (N-1,) bool per path segment: outside the workspace map (preview only)
+    objects: list = field(default_factory=list)    # camera objects: [(lo xyz, hi xyz, label, kind)] kind target /
+                                                   #   object / flat / failed / unknown
+    route_goals: list = field(default_factory=list)   # goals of an object route, in order (world m)
 
 
 def build_overlay(session, d: mujoco.MjData) -> Overlay:
@@ -61,6 +64,18 @@ def build_overlay(session, d: mujoco.MjData) -> Overlay:
         from .stations import RGBA
         ov.stations = [(s.floor_m, s.tcp_goal_m, RGBA.get(n, (0.7, 0.7, 0.7, 1))) for n, s in session.stations.items()
                        if s.floor_m is not None]
+    snap = getattr(session, "objects", None)
+    if snap is not None:
+        route = getattr(session, "route", None) or {}
+        targets = set(route.get("ids", []))
+        near = {b[0] for b in snap.boxes()}
+        for o in snap.objects:
+            if o.oid not in near:
+                continue
+            kind = ("target" if o.oid in targets else "unknown" if o.source == "depth" else
+                    {"ok": "object", "flat": "flat"}.get(o.status, "failed"))
+            ov.objects.append((o.box_lo, o.box_hi, o.label if o.source == "gemini" else "", kind))
+        ov.route_goals = [np.asarray(g, float) for g in route.get("goals_m", [])]
     ws = session.workspace_check() if hasattr(session, "workspace_check") else None
     if ws is not None and not ws.inside and ov.path is not None:
         ov.outside = ~ws.seg_inside
@@ -170,7 +185,16 @@ def _segment(scn, a, b, width, rgba, gtype=mujoco.mjtGeom.mjGEOM_CAPSULE):
         mujoco.mjv_connector(g, gtype, width, np.asarray(a, float), np.asarray(b, float))
 
 
+OBJECT_RGBA = {"target": (1.0, 0.55, 0.0, 0.35), "object": (1.0, 0.85, 0.1, 0.22), "flat": (0.6, 0.8, 1.0, 0.2),
+               "failed": (1.0, 0.2, 0.2, 0.25), "unknown": (0.7, 0.7, 0.7, 0.2)}
+
+
 def add_overlay(scn: mujoco.MjvScene, ov: Overlay, max_segments: int = 120) -> None:
+    for lo, hi, _label, kind in ov.objects:       # camera objects: their conservative boxes
+        _geom(scn, mujoco.mjtGeom.mjGEOM_BOX, (np.asarray(hi) - lo) / 2, (np.asarray(hi) + lo) / 2,
+              OBJECT_RGBA.get(kind, OBJECT_RGBA["unknown"]))
+    for g in ov.route_goals:
+        _geom(scn, mujoco.mjtGeom.mjGEOM_SPHERE, [0.008, 0, 0], g, (0.1, 0.9, 0.9, 1))
     for floor, goal, rgba in ov.stations:       # demo stations: a disc on the marker and its target point above it
         _geom(scn, mujoco.mjtGeom.mjGEOM_CYLINDER, [0.025, 0.002, 0], floor + [0, 0, 0.002], rgba)
         _geom(scn, mujoco.mjtGeom.mjGEOM_SPHERE, [0.008, 0, 0], goal, rgba)

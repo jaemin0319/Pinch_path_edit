@@ -361,7 +361,17 @@ def main(argv=None):
                     help="experimental: key C saves the current colour + depth pair of the same moment with the "
                          "calibration in effect (scene_frames.py; needs --hand --depth with the Astra). Kept out of "
                          "git: the frames may show people")
+    ap.add_argument("--objects", action="store_true",
+                    help="experimental: objects on the desk from the Astra (Gemini segmentation + depth, real_objects.py): "
+                         "scanned once the calibration is verified, again with key F or voice; voice 'A 찍고 B로 가줘' "
+                         "plans a path over them around the others for the whole arm, pre-validated in the background "
+                         "so '이대로 가자' runs it at once (needs --hand --depth --video --calib)")
+    ap.add_argument("--object-standoff", type=float, default=0.01, metavar="M",
+                    help="--objects: the gripper tip stops this far above a target's top (default 0.01 m)")
+    ap.add_argument("--gemini-model", default=None, help="--objects: Gemini model (default gemini_seg.DEFAULT_MODEL)")
     a = ap.parse_args(argv)
+    if a.objects and not a.depth:
+        ap.error("--objects needs --depth (and --hand, --video, --calib): objects are measured with the Astra depth")
     if a.record_scenes and not a.depth:
         ap.error("--record-scenes needs --depth (and --hand, --video, --calib): it saves the Astra colour + depth pair")
     pose_file = Path(a.calib).resolve().parent / "robot_pose.yaml" if a.calib else None
@@ -707,6 +717,37 @@ def main(argv=None):
               f"{'in 3-D with depth' if hand_depth is not None else 'height only (2-D mode, no depth)'}; "
               "only in edit mode: E or voice)", flush=True)
 
+    scanner = None
+    auto_scan = [False]
+    if a.objects:
+        if depth_src is None or hand_cam is None or getattr(cam_model, "conv", None) is None:
+            ap.error("--objects needs the Astra colour camera as the monitor (--video --hand) with --depth and a "
+                     "pac_vision --calib")
+        from .gemini_seg import DEFAULT_MODEL
+        from .model import file_sha
+        from .real_objects import ObjectScanner, depth_camera
+        from .scene_frames import capture
+        from .scene_objects import KnownGeometry, PerceptionConfig
+        depth_cam = depth_camera(cam_model.conv)
+        known_geo = KnownGeometry(cfg, depth_cam)
+        object_pc = PerceptionConfig(standoff_m=float(a.object_standoff))
+        scanner = ObjectScanner(cam_model, cam_model.conv, depth_cam, object_pc, model=a.gemini_model or DEFAULT_MODEL,
+                                calibration_hash=file_sha(a.calib)[:16], log_dir=ROOT / "logs" / "object_scans")
+
+        def object_scan() -> bool:
+            fr, why = capture(hand_cam, depth_src)
+            if fr is None:
+                print(f"object scan: no colour + depth pair of one moment ({why})", flush=True)
+                return False
+            q_now = d.qpos[idx.qpos].copy()
+            known = known_geo.mask(q_now, fr.depth_mm, object_pc.known_depth_tol_m)
+            return scanner.start(fr.rgb, fr.depth_mm, q_now, known, fr.t_rgb)
+        session.object_scan = object_scan
+        session.object_pc = object_pc
+        auto_scan[0] = True
+        print(f"objects: on (Gemini {scanner.model}, standoff {object_pc.standoff_m * 100:.1f} cm above a target; "
+              "first scan once the calibration is verified, then key F / voice)", flush=True)
+
     def record_scene() -> None:
         """Key C with --record-scenes: the colour + depth pair of this moment (scene_frames.py), no new camera."""
         from .scene_frames import capture, read_calibration, save
@@ -791,6 +832,19 @@ def main(argv=None):
                 wall0, sim0 = time.perf_counter(), d.time
                 lag_resets += 1
             session.watch(d)
+            if scanner is not None:                  # camera objects: a finished scan, the first automatic scan
+                res = scanner.poll()
+                if res is not None:
+                    session.set_objects(res.snapshot, res.error)
+                    objs = res.summary.get("objects", [])
+                    print(f"object scan: {len(objs)} object(s), Gemini {res.seg.latency_s:.1f} s"
+                          + (f", error {res.error}" if res.error else "") + (f" -> {res.folder}" if res.folder else ""),
+                          flush=True)
+                if auto_scan[0] and session.calib_state == "verified" and depth_src.latest()[0] is not None \
+                        and hand_cam.latest()[4] is not None:
+                    auto_scan[0] = False
+                    with session.acting("sim"):
+                        session.cmd_scan_objects()
             if now - last_render < render_dt:
                 time.sleep(0.001)
                 continue

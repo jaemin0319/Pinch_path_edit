@@ -11,7 +11,7 @@ const $ = (id) => document.getElementById(id);
 const A = '/static/assets/';
 const STEP_ICONS = ['route.svg', 'pen-tool.svg', 'check-square.svg', 'move-right.svg'];
 const CHIP_ICONS = { loading: 'loading.svg', check: 'check.svg', pause: 'pause.svg', warning: 'warning-triangle.svg' };
-const KEYS = 'NSVYHXUROEGQC';           // C: save a scene (only with --record-scenes)
+const KEYS = 'NSVYHXUROEGQCF';          // C: save a scene (--record-scenes), F: scan objects (--objects)
 
 let S = null;                       // the latest state from the app
 let graphOpen = false;

@@ -23,7 +23,11 @@ the camera calibration (a Deprojector) and the robot's joint state. No object po
    centre (the side away from the camera is not seen; everyday objects - cups, bottles, boxes, balls, bowls - are
    about symmetric about their top centre), + margin_xy_m; z from the desk to top_z + margin_z_m.
 3. Too few valid depth points in a mask (transparent, black, too close): status "measure_failed" and a tall column
-   (unknown_height_m) over the mask's footprint on the desk plane, so nothing plans through it.
+   (unknown_height_m) over the mask's footprint on the desk plane, so nothing plans through it. Enough depth but
+   nothing above min_height_m (a sheet of paper, a marker): status "flat", a low box (flat_height_m) over what the
+   depth shows of it. Not removed: from depth alone a transparent object standing up can look flat (the desk is
+   seen through it); the low box keeps the arm off it, it does not prove it flat.
+   Named objects whose boxes overlap mostly (a bottle and its cap) become one: union box, the larger mask's name.
 4. Depth blobs above the desk that no mask covers -> "unknown" obstacles (1 cm desk grid, connected cells). A wrong or
    missing Gemini mask never removes a physical obstacle. A blob whose box overlaps a named object's box is the rest
    of that object (a mask that covered only part of it): the named box grows to the union instead of a duplicate.
@@ -61,6 +65,11 @@ class PerceptionConfig:
     margin_xy_m: float = 0.02
     margin_z_m: float = 0.01
     unknown_height_m: float = 0.35        # column for an object whose depth could not be measured
+    flat_height_m: float = 0.02           # box over an object that shows no height (paper, markers)
+    flat_min_points: int = 200            # this many depth points and none above the desk = flat (a black-and-white
+                                          # board shows depth on its white parts only: ~25 % of it)
+    far_m: float = 0.65                   # obstacles wholly farther than this from the robot base (horizontally)
+                                          # cannot be touched by the arm: listed, not planned around
     known_dilate_px: int = 4
     known_depth_tol_m: float = 0.025
     cluster_grid_m: float = 0.01
@@ -81,6 +90,7 @@ class SceneObject:
     box_lo: np.ndarray                    # conservative box, world m
     box_hi: np.ndarray
     mask_area_px: int = 0
+    mask_format: str = ""                 # how Gemini gave the mask (polygon / png / box / partial)
 
     @property
     def top_z(self) -> float | None:
@@ -106,8 +116,18 @@ class SceneSnapshot:
             (o.label, o.status, np.round(o.box_lo, 3).tolist(), np.round(o.box_hi, 3).tolist()) for o in self.objects]}
         return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:16]
 
+    far_m: float = 0.65
+
     def boxes(self) -> list[tuple[str, np.ndarray, np.ndarray]]:
-        return [(o.oid, o.box_lo, o.box_hi) for o in self.objects]
+        """Obstacle boxes for planning: all but those wholly beyond far_m from the robot base (out of reach)."""
+        return [(o.oid, o.box_lo, o.box_hi) for o in self.objects if _near(o, self.far_m)]
+
+
+def _near(o: "SceneObject", far_m: float) -> bool:
+    """Some part of the box within far_m of the robot base (world x, y = 0) on the desk plane."""
+    dx = max(o.box_lo[0], 0.0, -o.box_hi[0]) if o.box_lo[0] > 0 or o.box_hi[0] < 0 else 0.0
+    dy = max(o.box_lo[1], 0.0, -o.box_hi[1]) if o.box_lo[1] > 0 or o.box_hi[1] < 0 else 0.0
+    return float(np.hypot(dx, dy)) <= far_m
 
 
 # ---------------------------------------------------------------------------------------------- geometry
@@ -257,7 +277,7 @@ def extract(seg_objects: list, depth_mm: np.ndarray, deproj, known: np.ndarray |
     k_di = np.ones((2 * cfg.mask_dilate_px + 1,) * 2, np.uint8)
     for i, so in enumerate(seg_objects):
         m = so.mask & ~known
-        fmt = getattr(so, "mask_format", "")
+        fmt = str(getattr(so, "mask_format", ""))
         refine = fmt == "box" or fmt.endswith("_partial")
         if refine:
             # only a box (or a partial outline in it) from Gemini: the raised blob in the box that overlaps the
@@ -272,11 +292,16 @@ def extract(seg_objects: list, depth_mm: np.ndarray, deproj, known: np.ndarray |
                 m = lab == (1 + int(np.argmax(score)))
         # a refined item covers just its blob: other raised pixels in the box stay "unknown" obstacles
         covered |= cv2.dilate((m if refine else so.mask).astype(np.uint8), k_di).astype(bool)
-        core = cv2.erode(m.astype(np.uint8), k_er).astype(bool) if cfg.erode_px > 0 else m
+        moved = bool(getattr(so, "rgb_area", 0))
+        # a mask moved onto the depth grid is sparse (only pixels with depth) and was eroded on the colour image
+        core = m if moved or cfg.erode_px <= 0 else cv2.erode(m.astype(np.uint8), k_er).astype(bool)
         if core.sum() < cfg.min_points:
             core = m
         n_mask = int(core.sum())
         ratio = float((core & valid).sum()) / max(n_mask, 1)
+        if getattr(so, "rgb_area", 0):
+            # a colour mask moved onto the depth grid holds only pixels WITH depth: compare with the colour area
+            ratio = min(1.0, float((m & valid).sum()) / float(so.rgb_area))
         # geometry from the whole (un-eroded) mask: eroding it cuts the top face's far edge (the silhouette) but
         # not its near edge (it continues into the side wall), 3 mm towards the camera. Desk pixels at the edge are
         # out by height already; the erosion is only for deciding whether the depth inside is usable.
@@ -285,15 +310,24 @@ def extract(seg_objects: list, depth_mm: np.ndarray, deproj, known: np.ndarray |
         Ps = _smooth_inside(P, sel, cfg.smooth_px)
         horiz = np.abs(_normals(Ps)[:, :, 2]) >= np.cos(np.radians(cfg.top_normal_deg))   # NaN -> False
         spts, shoriz = Ps[sel], horiz[sel]
+        if int((core & above).sum()) < cfg.min_points and (ratio >= cfg.min_valid_ratio or
+                                                           int((core & valid).sum()) >= cfg.flat_min_points):
+            v = P[core & valid]                            # depth all over it, nothing standing up: flat on the desk
+            lo_xy, hi_xy = v[:, :2].min(axis=0), v[:, :2].max(axis=0)
+            out.append(SceneObject(f"g{i}", so.label, "gemini", "flat", int((core & above).sum()), ratio, None,
+                                   np.array([lo_xy[0] - cfg.margin_xy_m, lo_xy[1] - cfg.margin_xy_m, 0.0]),
+                                   np.array([hi_xy[0] + cfg.margin_xy_m, hi_xy[1] + cfg.margin_xy_m,
+                                             cfg.flat_height_m]), int(so.mask.sum()), fmt))
+            continue
         if int((core & above).sum()) < cfg.min_points or ratio < cfg.min_valid_ratio:
-            fp = _desk_footprint(deproj.cam, m)
+            fp = so.desk_xy if getattr(so, "desk_xy", None) is not None else _desk_footprint(deproj.cam, m)
             if fp is None:
                 continue
             lo, hi = fp
             out.append(SceneObject(f"g{i}", so.label, "gemini", "measure_failed", len(pts), ratio, None,
                                    np.array([lo[0] - cfg.margin_xy_m, lo[1] - cfg.margin_xy_m, 0.0]),
                                    np.array([hi[0] + cfg.margin_xy_m, hi[1] + cfg.margin_xy_m, cfg.unknown_height_m]),
-                                   int(so.mask.sum())))
+                                   int(so.mask.sum()), fmt))
             continue
         finite = np.isfinite(spts[:, 2])
         top = float(np.max(spts[finite, 2])) if finite.any() else float(np.percentile(pts[:, 2], cfg.top_percentile))
@@ -308,7 +342,7 @@ def extract(seg_objects: list, depth_mm: np.ndarray, deproj, known: np.ndarray |
         out.append(SceneObject(f"g{i}", so.label, "gemini", "ok", len(pts), ratio, centre,
                                np.array([lo_xy[0] - cfg.margin_xy_m, lo_xy[1] - cfg.margin_xy_m, 0.0]),
                                np.array([hi_xy[0] + cfg.margin_xy_m, hi_xy[1] + cfg.margin_xy_m,
-                                         top + cfg.margin_z_m]), int(so.mask.sum())))
+                                         top + cfg.margin_z_m]), int(so.mask.sum()), fmt))
     # depth blobs nobody named: still obstacles
     rest = above & ~covered
     q = P[rest]
@@ -332,7 +366,28 @@ def extract(seg_objects: list, depth_mm: np.ndarray, deproj, known: np.ndarray |
                                    np.array([lo_xy[0] - cfg.margin_xy_m, lo_xy[1] - cfg.margin_xy_m, 0.0]),
                                    np.array([hi_xy[0] + cfg.margin_xy_m, hi_xy[1] + cfg.margin_xy_m,
                                              top + cfg.margin_z_m])))
-    named = [o for o in out if o.source == "gemini"]
+    # named objects mostly on top of each other (a bottle and its cap): one object, union box, larger mask's name
+    def xy_overlap(a, b) -> float:
+        ix = min(a.box_hi[0], b.box_hi[0]) - max(a.box_lo[0], b.box_lo[0])
+        iy = min(a.box_hi[1], b.box_hi[1]) - max(a.box_lo[1], b.box_lo[1])
+        area = lambda o: max((o.box_hi[0] - o.box_lo[0]) * (o.box_hi[1] - o.box_lo[1]), 1e-9)   # noqa: E731
+        return max(ix, 0.0) * max(iy, 0.0) / min(area(a), area(b))
+    # the name of a whole outline wins over a box or a partial outline (e.g. "bottle" over "bottle cap")
+    named = sorted([o for o in out if o.source == "gemini" and o.status == "ok"],
+                   key=lambda o: (o.mask_format == "box" or o.mask_format.endswith("_partial"), -o.mask_area_px))
+    gone = []
+    for i, a in enumerate(named):
+        if any(a is g for g in gone):
+            continue
+        for b in named[i + 1:]:
+            if not any(b is g for g in gone) and xy_overlap(a, b) > 0.6:
+                a.box_lo, a.box_hi = np.minimum(a.box_lo, b.box_lo), np.maximum(a.box_hi, b.box_hi)
+                if b.top_centre is not None and (a.top_centre is None or b.top_centre[2] > a.top_centre[2]):
+                    a.top_centre = b.top_centre               # the highest top of the two is the object's top
+                a.n_points += b.n_points
+                gone.append(b)
+    out = [o for o in out if not any(o is g for g in gone)]
+    named = [o for o in out if o.source == "gemini" and o.status == "ok"]   # blobs join measured objects only
     merged = []
     for u in [o for o in out if o.source == "depth"]:
         def overlap(g):
@@ -345,7 +400,9 @@ def extract(seg_objects: list, depth_mm: np.ndarray, deproj, known: np.ndarray |
             best.n_points += u.n_points
             merged.append(u)
     out = [o for o in out if not any(o is u for u in merged)]
-    return SceneSnapshot(out, calibration_hash, t_frame)
+    snap = SceneSnapshot(out, calibration_hash, t_frame)
+    snap.far_m = cfg.far_m
+    return snap
 
 
 def goal_above(obj: SceneObject, cfg: PerceptionConfig) -> np.ndarray:
