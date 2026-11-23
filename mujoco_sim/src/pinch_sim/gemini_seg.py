@@ -23,6 +23,11 @@ polygon that lies inside its box but covers only part of it (seen: only the top 
 outside the image, an empty or image-sized mask, an undecodable PNG are dropped with the reason. Every parse records
 PARSER_VERSION and the model name.
 
+Usage log: every request appends one JSON line to ~/.cache/pinch_khu/gemini_usage.jsonl ($PINCH_KHU_GEMINI_LOG): UTC
+time, model, HTTP status, latency, and for a 429 the quota id, its limit and Google's retry delay. No key, image or
+prompt. There is no API that tells the remaining quota (the free tier counts requests per day per project per model
+and resets at midnight Pacific time), so this log is what the Claude Code status mod `gemini-quota` reads.
+
 Image conventions: the frame is sent exactly as the simulator shows it (rotate_180 applied, Astra colour not
 mirrored), so the masks are in the same pixel grid as the RGB->depth registration.
 """
@@ -87,6 +92,38 @@ class SegResult:
             "error": self.error}
 
 
+def usage_log_path() -> Path:
+    return Path(os.environ.get("PINCH_KHU_GEMINI_LOG") or Path.home() / ".cache" / "pinch_khu" / "gemini_usage.jsonl")
+
+
+def _log_usage(entry: dict) -> None:
+    """One line per request; never lets a logging problem fail the request."""
+    try:
+        path = usage_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _quota_details(doc: dict) -> dict:
+    """quota id / limit / retry delay (s) from a 429's error.details, if present."""
+    out: dict = {}
+    for det in (doc.get("error") or {}).get("details") or []:
+        t = str(det.get("@type", ""))
+        if t.endswith("QuotaFailure"):
+            v = (det.get("violations") or [{}])[0]
+            out.update(quota_id=v.get("quotaId"), limit=v.get("quotaValue"),
+                       quota_model=(v.get("quotaDimensions") or {}).get("model"))
+        elif t.endswith("RetryInfo"):
+            try:
+                out["retry_s"] = float(str(det.get("retryDelay", "")).rstrip("s"))
+            except ValueError:
+                pass
+    return out
+
+
 def api_key() -> str:
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     if key:
@@ -121,14 +158,30 @@ def request(image_bgr: np.ndarray, *, model: str = DEFAULT_MODEL, prompt: str = 
             "generationConfig": dict(generation_config(model), **({"responseSchema": SCHEMA} if schema else {}))}
     req = urllib.request.Request(API.format(model=model), data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "x-goog-api-key": key or api_key()})
+    return _send(req, model, timeout_s)
+
+
+def _send(req, model: str, timeout_s: float) -> tuple[str, float]:
     t0 = time.monotonic()
+    entry = {"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ts": time.time(), "model": model}
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as r:
             doc = json.load(r)
     except urllib.error.HTTPError as e:
-        msg = e.read().decode(errors="replace")[:300]
-        raise RuntimeError(f"Gemini HTTP {e.code}: {msg}") from None
+        raw = e.read().decode(errors="replace")
+        try:
+            det = _quota_details(json.loads(raw))
+        except ValueError:
+            det = {}
+        _log_usage(dict(entry, status=e.code, latency_s=round(time.monotonic() - t0, 2), **det))
+        extra = (f" [quota {det.get('quota_id')} limit {det.get('limit')}, retry in {det['retry_s'] / 3600:.1f} h]"
+                 if "retry_s" in det else "")
+        raise RuntimeError(f"Gemini HTTP {e.code}{extra}: {raw[:300]}") from None
+    except (urllib.error.URLError, OSError) as e:
+        _log_usage(dict(entry, status="network", latency_s=round(time.monotonic() - t0, 2)))
+        raise RuntimeError(f"Gemini request failed: {e}") from None
     dt = time.monotonic() - t0
+    _log_usage(dict(entry, status=200, latency_s=round(dt, 2)))
     parts = ((doc.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
     text = "".join(p.get("text", "") for p in parts if not p.get("thought"))
     if not text:
@@ -263,7 +316,8 @@ def segment(image_bgr: np.ndarray, *, model: str = DEFAULT_MODEL, prompt: str = 
             if schema and "HTTP 400" in str(exc) and "chema" in str(exc):
                 schema = False                                       # this model refuses the schema: plain JSON
                 continue
-            if attempt < retries and ("HTTP 503" in str(exc) or "HTTP 429" in str(exc)):
+            busy = "HTTP 503" in str(exc) or ("HTTP 429" in str(exc) and "PerDay" not in str(exc))
+            if attempt < retries and busy:         # a used-up DAILY quota does not come back in seconds
                 time.sleep(2.0 * (attempt + 1))                      # busy: a short back-off, then again
                 continue
             return SegResult([], model, 0.0, "", error=str(exc)[:300])
@@ -272,3 +326,16 @@ def segment(image_bgr: np.ndarray, *, model: str = DEFAULT_MODEL, prompt: str = 
     except (ValueError, json.JSONDecodeError) as exc:
         return SegResult([], model, dt, text, error=f"unparsable response: {exc}"[:300])
     return SegResult(objs, model, dt, text, dropped)
+
+
+def ping(model: str = DEFAULT_MODEL, key: str | None = None) -> str:
+    """A one-word text request (no image): uses one request of the day's quota when there is quota left; when the
+    quota is used up it costs nothing and the 429 (logged) says until when."""
+    body = {"contents": [{"parts": [{"text": "Reply with OK."}]}], "generationConfig": {"maxOutputTokens": 5}}
+    req = urllib.request.Request(API.format(model=model), data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "x-goog-api-key": key or api_key()})
+    try:
+        _send(req, model, 30.0)
+        return "ok"
+    except RuntimeError as exc:
+        return str(exc)[:200]

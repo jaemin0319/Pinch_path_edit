@@ -315,3 +315,28 @@ def test_without_a_map_nothing_is_reverted(scene, cfg, data):
     s.edit_begin(k, p0, free=True)
     s.edit_update(p0 + [0, 0, 0.10])
     assert s.edit_end() is True
+
+
+# ------------------------------------------------------------------------------------------ usage log (no network)
+def test_a_429_is_logged_with_its_quota_and_retry(tmp_path, monkeypatch):
+    import io
+    import urllib.error
+
+    from pinch_sim import gemini_seg as gs
+    log = tmp_path / "usage.jsonl"
+    monkeypatch.setenv("PINCH_KHU_GEMINI_LOG", str(log))
+    body = json.dumps({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "details": [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [
+            {"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier", "quotaValue": "20",
+             "quotaDimensions": {"model": "gemini-3-flash"}}]},
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "16228s"}]}}).encode()
+
+    def refuse(req, timeout):
+        assert "x-goog-api-key" in {k.lower() for k in req.headers}
+        raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(body))
+    monkeypatch.setattr(gs.urllib.request, "urlopen", refuse)
+    res = gs.segment(np.zeros((8, 8, 3), np.uint8), key="test-key", retries=0)
+    assert res.objects == [] and "limit 20" in res.error and "retry in 4.5 h" in res.error
+    line = json.loads(log.read_text().splitlines()[-1])
+    assert line["status"] == 429 and line["retry_s"] == 16228.0 and line["limit"] == "20"
+    assert line["quota_id"].startswith("GenerateRequestsPerDay") and "test-key" not in log.read_text()
