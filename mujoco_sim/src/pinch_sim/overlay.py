@@ -16,6 +16,8 @@ LOW_COLOR, HIGH_COLOR = np.array([0.1, 0.3, 1.0]), np.array([1.0, 0.1, 0.1])   #
 REFERENCE_COLOR = (0.75, 0.75, 0.75, 0.45)  # the generated path before edits (thin, translucent)
 SELECTED_COLOR = (1.0, 1.0, 1.0, 1)        # point being dragged (white; blue now means "low")
 POINTED_COLOR = (1.0, 0.85, 0.0, 1)        # clicked point for voice edits (yellow)
+OUTSIDE_COLOR = (1.0, 0.0, 0.0, 1)         # segment outside the workspace map (drawn with a white rim on the camera
+                                           # image, so it does not read as the height colours' "high" red)
 EDITABLE_STATES = ("GENERATED", "SELECTED", "PASSED", "FAILED")   # = session.EDITABLE (no import cycle)
 PATH_COLOR = {"GENERATED": (1, 1, 1, 1), "SELECTED": (1, 0.85, 0, 1), "VALIDATING": (1, 0.85, 0, 1),
               "PASSED": (0.1, 0.9, 0.2, 1), "FAILED": (0.95, 0.1, 0.1, 1), "EXECUTING": (0.1, 0.9, 0.2, 1),
@@ -40,6 +42,7 @@ class Overlay:
     height_until: int | None = None
     peak: np.ndarray | None = None          # highest point of the coloured part (edit phase only), world m
     stations: list = field(default_factory=list)   # demo stations: [(floor xyz, target xyz, rgba)] (stations.py)
+    outside: np.ndarray | None = None       # (N-1,) bool per path segment: outside the workspace map (preview only)
 
 
 def build_overlay(session, d: mujoco.MjData) -> Overlay:
@@ -58,6 +61,9 @@ def build_overlay(session, d: mujoco.MjData) -> Overlay:
         from .stations import RGBA
         ov.stations = [(s.floor_m, s.tcp_goal_m, RGBA.get(n, (0.7, 0.7, 0.7, 1))) for n, s in session.stations.items()
                        if s.floor_m is not None]
+    ws = session.workspace_check() if hasattr(session, "workspace_check") else None
+    if ws is not None and not ws.inside and ov.path is not None:
+        ov.outside = ~ws.seg_inside
     k = session.pointed_index() if session.state in EDITABLE_STATES else None
     if k is not None:
         ov.pointed = session.path.points_m[k].copy()
@@ -121,7 +127,7 @@ def segment_colors(ov: "Overlay", idx: np.ndarray) -> list:
     """Colour for each drawn segment idx[i] -> idx[i+1]."""
     base = PATH_COLOR.get(ov.state, (1, 1, 1, 1))
     if ov.state not in HEIGHT_STATES or ov.height_until is None:
-        return [base] * (len(idx) - 1)
+        return _mark_outside(ov, idx, [base] * (len(idx) - 1))
     start = ov.height_from or 0
     end = ov.height_until
     mids = np.array([(ov.path[a, 2] + ov.path[b, 2]) / 2 for a, b in zip(idx[:-1], idx[1:])])
@@ -131,7 +137,20 @@ def segment_colors(ov: "Overlay", idx: np.ndarray) -> list:
         cols = height_colors(mids[inside])
         for k, c in zip(np.flatnonzero(inside), cols):
             out[k] = tuple(c)
-    return out
+    return _mark_outside(ov, idx, out)
+
+
+def outside_segments(ov: "Overlay", idx: np.ndarray) -> np.ndarray:
+    """(len(idx)-1,) bool: the drawn segment idx[i] -> idx[i+1] covers a path segment outside the workspace map."""
+    if ov.outside is None or len(idx) < 2:
+        return np.zeros(max(len(idx) - 1, 0), bool)
+    return np.array([bool(ov.outside[a:max(b, a + 1)].any()) for a, b in zip(idx[:-1], idx[1:])])
+
+
+def _mark_outside(ov: "Overlay", idx: np.ndarray, colors: list) -> list:
+    for k in np.flatnonzero(outside_segments(ov, idx)):
+        colors[k] = OUTSIDE_COLOR
+    return colors
 
 
 def _geom(scn: mujoco.MjvScene, gtype, size, pos, rgba, mat=None) -> mujoco.MjvGeom | None:

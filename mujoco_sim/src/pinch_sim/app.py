@@ -10,6 +10,7 @@ that window has keyboard focus:
   N new seeded target   S select shown path   V request validation   Y approve & execute
   H return path to ready   X cancel/stop (also cancels a drag)   U undo  R redo  O original path   Q quit
   E edit mode on/off (the hand edits only in edit mode)   G target = the object the depth camera sees (--depth)
+  C save the colour + depth pair of this moment (experimental, only with --record-scenes)
 Path editing (side_cam image area): left-press near a path point picks it, dragging changes only its
 height: x, y stay fixed and z is the point of the vertical line through it that is closest to the
 mouse ray (real side_cam pose/fovy), release keeps the edit,
@@ -351,7 +352,18 @@ def main(argv=None):
     ap.add_argument("--depth", action="store_true",
                     help="Astra depth (pac_vision, OpenNI2) for the hand: a pinch moves the grabbed point by the "
                          "hand's 3-D motion, 1:1 (needs --hand, --video and a real pac_vision --calib)")
+    ap.add_argument("--workspace-map", nargs="?", const="auto", metavar="DIR_OR_FILE",
+                    help="experimental (feature/vision-avoidance): colour path segments red while editing where the "
+                         "precomputed task workspace (tool down, workspace_map.py) does not reach; preview only, "
+                         "validation still decides. auto = workspace_maps/ (build: python -m pinch_sim.workspace_map "
+                         "[--real-arm])")
+    ap.add_argument("--record-scenes", metavar="DIR",
+                    help="experimental: key C saves the current colour + depth pair of the same moment with the "
+                         "calibration in effect (scene_frames.py; needs --hand --depth with the Astra). Kept out of "
+                         "git: the frames may show people")
     a = ap.parse_args(argv)
+    if a.record_scenes and not a.depth:
+        ap.error("--record-scenes needs --depth (and --hand, --video, --calib): it saves the Astra colour + depth pair")
     pose_file = Path(a.calib).resolve().parent / "robot_pose.yaml" if a.calib else None
     if a.robot_pose or (pose_file is not None and pose_file.exists()):
         from .canvas import set_robot_pose
@@ -452,6 +464,20 @@ def main(argv=None):
                       log_path=ROOT / f"logs/session_{stamp}.jsonl")
     session.real_arm = arm
     print(f"model {sha[:12]}  MuJoCo {mujoco.__version__}  log logs/session_{stamp}.jsonl")
+    if a.workspace_map is not None:
+        from .workspace_map import DEFAULT_DIR, StaleMap, WorkspaceMap, load_for, map_digest, MapSpec
+        try:
+            src = Path(a.workspace_map) if a.workspace_map != "auto" else DEFAULT_DIR
+            if src.is_file():
+                wmap = WorkspaceMap.load(src, map_digest(m, idx, cfg, MapSpec(), ready_q(m)[idx.qpos]))
+            else:
+                wmap = load_for(m, idx, cfg, directory=src)
+        except (FileNotFoundError, StaleMap) as exc:
+            ap.error(f"--workspace-map: {exc}")
+        session.workspace_map = wmap
+        print(f"workspace map: {wmap.meta.get('cells_inside')} cells of {wmap.h * 100:.0f} cm inside "
+              f"({wmap.meta.get('profile')}, built {wmap.meta.get('created')}, digest {wmap.digest[:12]}); "
+              "preview only", flush=True)
     if a.stations is not None:
         pass                                             # the first path is HOME -> S once the markers are read
     elif a.target_r is not None:
@@ -681,6 +707,27 @@ def main(argv=None):
               f"{'in 3-D with depth' if hand_depth is not None else 'height only (2-D mode, no depth)'}; "
               "only in edit mode: E or voice)", flush=True)
 
+    def record_scene() -> None:
+        """Key C with --record-scenes: the colour + depth pair of this moment (scene_frames.py), no new camera."""
+        from .scene_frames import capture, read_calibration, save
+        cam_cfg = (getattr(cam_model, "conv", None) and cam_model.conv.info.get("camera")) or {}
+        robot = {"q_rad": d.qpos[idx.qpos].round(6).tolist(),
+                 "tcp_world_m": d.site_xpos[idx.tcp_site].round(5).tolist(),
+                 "source": "real arm (measured)" if arm is not None and not a.rehearse else "simulator"}
+        fr, why = capture(hand_cam, depth_src, calibration=read_calibration(Path(a.calib).resolve().parent),
+                          camera={"rotate_180": bool(cam_cfg.get("rotate_180", False)),
+                                  "depth": cam_cfg.get("depth"), "rgb": cam_cfg.get("rgb")}, robot=robot)
+        if fr is None:
+            print(f"scene not saved: {why}", flush=True)
+            if alerts is not None:
+                alerts.toast("장면 저장 안 됨", f"같은 순간의 컬러·깊이를 못 얻었어요 ({why})")
+            return
+        path = save(fr, Path(a.record_scenes))
+        print(f"scene saved: {path} (colour->depth {fr.skew_s * 1000:.1f} ms); fill in {path.with_suffix('.json').name}",
+              flush=True)
+        if alerts is not None:
+            alerts.toast("장면 저장", f"{path.name} (시간차 {fr.skew_s * 1000:.0f} ms)", warn=False)
+
     def on_mouse(event, x, y, flags, param):
         xi, yi = layout.to_image(x, y)
         if event == cv2.EVENT_LBUTTONDOWN:
@@ -888,10 +935,14 @@ def main(argv=None):
                 keys += more
                 if why:
                     alerts.toast("요청을 처리하지 않았어요", why)
+            session.update_workspace_notice()     # no-op without --workspace-map
             for k in keys:
                 if k == "Q":
                     viewer.close()
                     break
+                if k == "C" and a.record_scenes:     # experimental: save the colour + depth pair of this moment
+                    record_scene()
+                    continue
                 print(f"key {k} ({KOREAN[session.state]})", flush=True)
                 with session.acting("key"):
                     session.handle_key(k, d)

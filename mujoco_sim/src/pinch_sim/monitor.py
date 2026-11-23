@@ -19,7 +19,7 @@ import mujoco
 import numpy as np
 
 from .camera_model import CameraModel
-from .overlay import PATH_COLOR, REFERENCE_COLOR, Overlay, segment_colors
+from .overlay import OUTSIDE_COLOR, PATH_COLOR, REFERENCE_COLOR, Overlay, outside_segments, segment_colors
 
 SHIFT = 4                       # sub-pixel drawing: coordinates * 2**SHIFT
 _S = 1 << SHIFT
@@ -113,6 +113,14 @@ def draw_overlay_2d(img: np.ndarray, cam: CameraModel, ov: Overlay, line_px: int
         idx = np.arange(len(ov.path))
         cols = [_bgr(c) for c in segment_colors(ov, idx)]
         _polyline(img, cam, ov.path, cols, line_px, halo=(35, 35, 35))
+        bad = outside_segments(ov, idx)
+        if bad.any():                           # outside the workspace map: red with a white rim (not "high")
+            uv, front = cam.project(ov.path)
+            seg = [i for i in np.flatnonzero(bad) if front[i] and front[i + 1]]
+            for i in seg:
+                cv2.line(img, _pt(uv[i]), _pt(uv[i + 1]), (255, 255, 255), line_px + 4, cv2.LINE_AA, SHIFT)
+            for i in seg:
+                cv2.line(img, _pt(uv[i]), _pt(uv[i + 1]), _bgr(OUTSIDE_COLOR), line_px + 1, cv2.LINE_AA, SHIFT)
     if ov.approach is not None:
         _dot(img, cam, ov.approach, 5, (230, 230, 25))
     if ov.tcp_goal is not None:

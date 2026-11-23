@@ -57,6 +57,9 @@ STATES = ("HOLD", "GENERATED", "SELECTED", "VALIDATING", "PASSED", "FAILED", "EX
 KOREAN = {"HOLD": "대기(자세 유지)", "GENERATED": "경로 생성됨", "SELECTED": "경로 선택됨", "VALIDATING": "검증 중",
           "PASSED": "검증 통과", "FAILED": "검증 실패", "EXECUTING": "실행 중", "DONE": "완료", "ABORTED": "중단됨"}
 EDITABLE = ("GENERATED", "SELECTED", "PASSED", "FAILED")
+# where the workspace map preview colours the path: while it is being edited / chosen, not once validation passed
+# (a PASS is the authority there; the map is conservative)
+WORKSPACE_STATES = ("GENERATED", "SELECTED", "FAILED")
 
 
 @dataclass
@@ -153,7 +156,36 @@ class Session:
         self.station_goal: str | None = None  # station of the current / last outbound move
         self.station_dip_m = 0.0              # S -> B / C and the way back end this far below the target and stay
         self._at_base = False                 # updated every frame (watch) for status()
+        # set by the app with --workspace-map (workspace_map.py): a precomputed map of where the TCP can be with the
+        # tool down. Preview only (red segments while editing, one notice); validation still decides. None = off.
+        self.workspace_map = None
+        self._ws_cache: tuple = (None, None)  # (path fingerprint, PathWorkspace)
+        self._ws_out = False                  # the current path had segments outside the map at the last update
         self._actor, self._request_id = "sim", ""
+
+    # ------------------------------------------------------------------ workspace map preview (optional)
+    def workspace_check(self):
+        """The current path against the workspace map: PathWorkspace, or None (no map, no path, not an edit state).
+        Only for display and a notice: it never allows or blocks anything (validation does)."""
+        if self.workspace_map is None or self.path is None or self.state not in WORKSPACE_STATES:
+            return None
+        fp = self.path.fingerprint
+        if self._ws_cache[0] != fp:
+            self._ws_cache = (fp, self.workspace_map.check_path(self.path.points_m))
+        return self._ws_cache[1]
+
+    def update_workspace_notice(self) -> None:
+        """Once per main-loop pass: one notice when the path first leaves the map (a drag or a voice edit), not one
+        per frame. Coming back inside clears it silently."""
+        r = self.workspace_check()
+        out = r is not None and not r.inside
+        if out and not self._ws_out:
+            k = r.first_outside
+            where = None if k is None else [round(float(v), 4) for v in self.path.points_m[k]]
+            self._emit(f"workspace map: {r.n_outside} segment(s) outside the reachable region (first at path index "
+                       f"{k}) - preview only, validation decides", "workspace", n_outside=r.n_outside,
+                       first_index=k, where_m=where)
+        self._ws_out = out
 
     # ------------------------------------------------------------------ bookkeeping
     @contextmanager
