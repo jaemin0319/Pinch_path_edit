@@ -42,7 +42,7 @@
 - 컬러 640×480 (OpenCV V4L2, 장치 이름 `Astra`로 찾음). 시뮬레이터 화면에서는 **좌우반전하지 않고** 180°만 돌린다 (`HandConfig(mirror=False, rotate_180=…)`).
 - 깊이 640×480, uint16 mm (OpenNI2, Orbbec redist). 읽을 때 **좌우반전(`depth.flip: true`) 뒤 180° 회전**한다 (`pac_vision/astra_depth.py`). 내부 파라미터 fx = fy = 570, cx 320, cy 240, `z_offset_m` −0.021, 0.6 m보다 가까우면 0.
 - RGB↔depth 정합(`pose.yaml`)과 `cam2base.yaml`은 돌린 좌표 기준이다. 시뮬레이터는 보정 사본의 flip·rotate_180이 지금 설정과 다르면 시작을 거부한다 (`pac_vision/session.py`).
-- 보정 (2026-10-26 22:27): A4 점 rms 1.7 mm, 기준점 오차 3.5 mm, 평면 rms 1.4 mm, `passed: true`.
+- 보정 (`cam2base.yaml`, 2026-10-29 20:12): A4 점 rms 1.7 mm, 기준점(holdout) 오차 3.5 mm, 평면 rms 1.4 mm, 기울기 57°, 카메라는 base_ref (−0.77, 0.46, 0.64) m, `passed: true`.
 - 5번 마커 확인: 마지막 기록(2026-10-28 01:46)은 `not_visible`. 허용 8 px, 10 mm.
 - 컬러·깊이 동기화: 두 스트림, 두 스레드, 장치 타임스탬프·하드웨어 동기 없음. 각 프레임은 읽은 직후의 `time.monotonic()`. 손 입력은 `hand_depth.pick_depth`로 가장 가까운 깊이 프레임을 고르고 50 ms 넘게 떨어지면 거부한다. 2026-10-23 실측: 컬러 25 fps, 깊이 15.4 fps, 시간차 p50 8.3 / p95 22.7 / 최대 31.4 ms.
 - 깊이 누락: 2026-10-28 보정 세션 프레임에서 유효 깊이 픽셀은 43 %였다. 깊이가 없는 곳은 빈 공간이 아니다.
