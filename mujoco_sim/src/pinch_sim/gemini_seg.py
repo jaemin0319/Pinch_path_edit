@@ -49,8 +49,14 @@ import numpy as np
 PARSER_VERSION = 4              # 2: polygon order from the box; 3: flat lists, box-only; 4: partial polygons
 API = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 DEFAULT_MODEL = "gemini-3-flash-preview"
-PROMPT = ("Give the segmentation masks for every separate physical object standing or lying on the wooden table. "
-          "Do not include the table itself, the floor, the white robot arm, or the grey plate under the robot. "
+# 2026-11-23: the real desk is white and the robot stands on a wooden board at the image's right; the wall, shelves,
+# boxes and other tables behind the desk are not objects on it ("책상 위만"), and the robot is never one ("화면
+# 오른쪽 로봇은 세그멘테이션 하지 마"). scene_objects also leaves them out by geometry (desk area, robot zone).
+PROMPT = ("Give the segmentation masks for every separate physical object standing or lying on the top of the table "
+          "that the robot arm stands on. "
+          "Do not include: the table itself; the robot arm that stands on a plate or board on this table (a white arm, "
+          "on the right side of the image on the real desk), its plate or board and its cables; anything that is not "
+          "on this table top (the floor, walls, shelves, boxes, bags, furniture or other tables in the background). "
           "Output a JSON list of segmentation masks where each entry contains the 2D bounding box in the key "
           "\"box_2d\" as [y0, x0, y1, x1] normalized to 0-1000, the segmentation mask in key \"mask\" as the "
           "object's outline polygon: a list of at least 12 [y, x] points normalized to 0-1000 that follow the visible "
@@ -306,10 +312,17 @@ def parse(text: str, width: int, height: int, *, max_area_frac: float = 0.35, mi
 
 
 def segment(image_bgr: np.ndarray, *, model: str = DEFAULT_MODEL, prompt: str = PROMPT, key: str | None = None,
-            timeout_s: float = 90.0, retries: int = 2, schema: bool = True) -> SegResult:
+            timeout_s: float = 30.0, retries: int = 2, schema: bool = True) -> SegResult:
     """Call Gemini and parse. Errors (network, HTTP, bad JSON) come back as SegResult.error with no objects: the
-    caller then has only the depth obstacles and must not treat the scene as empty."""
+    caller then has only the depth obstacles and must not treat the scene as empty.
+
+    A request that times out or loses the network is tried once more: 2026-11-23 17:53 one request hung for the
+    whole 90 s and the scan came back with every object unnamed, while the same frame and prompt answered in 10 s at
+    17:58 (answers take 4-12 s). From 18:03 every segmentation request hung (old and new prompt, PNG and JPEG,
+    another model) while a short question about a small image answered in 3 s: Google's side. A hung request still
+    counts against the 20 a day, so only one more try (each waits timeout_s = 30 s)."""
     h, w = image_bgr.shape[:2]
+    hung = 0
     for attempt in range(retries + 2):
         try:
             text, dt = request(image_bgr, model=model, prompt=prompt, key=key, timeout_s=timeout_s, schema=schema)
@@ -318,7 +331,10 @@ def segment(image_bgr: np.ndarray, *, model: str = DEFAULT_MODEL, prompt: str = 
             if schema and "HTTP 400" in str(exc) and "chema" in str(exc):
                 schema = False                                       # this model refuses the schema: plain JSON
                 continue
-            busy = "HTTP 503" in str(exc) or ("HTTP 429" in str(exc) and "PerDay" not in str(exc))
+            net = "request failed" in str(exc)                   # timeout / network: _send's RuntimeError
+            busy = "HTTP 503" in str(exc) or ("HTTP 429" in str(exc) and "PerDay" not in str(exc)) or \
+                (net and hung == 0)
+            hung += net
             if attempt < retries and busy:         # a used-up DAILY quota does not come back in seconds
                 time.sleep(2.0 * (attempt + 1))                      # busy: a short back-off, then again
                 continue

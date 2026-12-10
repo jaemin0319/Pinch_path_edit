@@ -123,6 +123,38 @@ class PacVisionCamera:
         return cal_to_world(np.asarray(base, float).reshape(-1, 3)[0])
 
 
+def markers_at_calibration(path: str | Path, ids=None) -> list[tuple[str, np.ndarray]]:
+    """Where the fixed check markers (id 5) were when this calibration was made: [(id, p_cal)], desk z = 0.
+
+    Found on the still colour image the calibration saved (the session file its cam2base.yaml names,
+    data/sessions/<time>.npz) and put on the desk with this same calibration (made from board markers 1-4).
+    So it is the calibration's own record, not markers.yaml's base_m, and a new calibration brings its own.
+    Drawn as a yellow dot: the live marker off the dot = the camera (or the marker) moved since then.
+    ids: markers.yaml's ids next to the calibration (default 5). No session file / marker not seen -> fewer."""
+    path = Path(path).resolve()
+    dictionary, want = "DICT_4X4_50", list(ids) if ids is not None else None
+    mk = path.parent / "markers.yaml"
+    if mk.exists():
+        doc = yaml.safe_load(mk.read_text(encoding="utf-8")) or {}
+        dictionary = str(doc.get("dictionary", dictionary))
+        if want is None:
+            want = [int(k) for k in (doc.get("markers") or {})]
+    want = want or [5]
+    sf = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("session_file")
+    sp = None if not sf else (Path(sf) if Path(sf).is_absolute() else path.parent.parent / sf)
+    if sp is None or not sp.exists():
+        return []
+    with np.load(sp) as npz:
+        if "rgb" not in npz.files:
+            return []
+        img = np.asarray(npz["rgb"])
+    _import_pac_vision(path)
+    from pac_vision.markers import detect
+    seen = detect(img, dictionary)
+    cam = PacVisionCamera.load(path, img.shape[1], img.shape[0])
+    return [(str(i), world_to_cal(cam.desk_point(*seen[i]))) for i in want if i in seen]
+
+
 def load_camera(path: str | Path, fallback_loader):
     """Real pac_vision result -> PacVisionCamera; anything else (our MOCK file) -> fallback_loader(path)."""
     return PacVisionCamera.load(path) if is_pac_vision_file(path) else fallback_loader(path)
@@ -193,13 +225,18 @@ class MarkerMonitor:
     """
 
     def __init__(self, cam: "PacVisionCamera", markers_path: str | Path | None, period_s: float = 0.5,
-                 confirm: int = 2, lost_after_s: float = 5.0):
+                 confirm: int = 2, lost_after_s: float = 5.0, at_calibration=None):
+        """at_calibration: [(id, p_cal)] from markers_at_calibration. Those markers are checked against where they
+        were when the calibration was made (2026-12-07 user decision), not markers.yaml's base_m; markers.yaml still
+        gives the dictionary, the tolerances and the other markers."""
         self.cam, self.period_s, self.confirm, self.lost_after_s = cam, period_s, confirm, lost_after_s
         self.mset = None
         self.path = Path(markers_path) if markers_path else None
         if self.path is not None and self.path.exists():
             from pac_vision.markers import load_markers
             self.mset = load_markers(self.path)
+            for mid, p in at_calibration or []:
+                self.mset.markers[int(mid)] = np.asarray(p, float).reshape(3)
         self.state = "checking" if self.mset is not None else "no_config"
         self.result = None                # last pac_vision VerifyResult
         self._last_t = -1e9
@@ -211,16 +248,19 @@ class MarkerMonitor:
         return self.state == "verified"
 
     def text(self) -> str:
-        r = self.result
+        """The badge: the markers' position error on the desk (x, y) only (2026-12-07 user: "정합은 xy기준 위치 오차만
+        보여줘 … 그냥 확인용으로 둬"). pac_vision's desk_mm is already x, y: the seen marker centre is cut with the
+        horizontal plane at the marker's own height. The newest check's number, the colour from the confirmed state."""
         if self.state == "no_config":
-            return "정합 미검증: 기준 표지 설정 없음 (markers.yaml)"
-        if self.state == "checking":
-            return "정합 확인 중 (기준 표지)"
-        if self.state == "moved":
-            return "카메라가 움직였어요 - 다시 보정하세요" + (f" ({r.summary()})" if r is not None else "")
-        if self.state == "not_visible":
-            return "정합 미검증: 기준 표지가 안 보여요"
-        return r.summary() if r is not None else "정합 확인됨"
+            return "정합 xy 오차: 기준 표지 설정 없음"
+        r = self.result
+        if r is None:
+            return "정합 xy 오차: 확인 중"
+        if r.max_desk_mm is None:
+            return "정합 xy 오차: 기준 표지가 안 보여요"
+        if not np.isfinite(r.max_desk_mm):
+            return "정합 xy 오차: 잴 수 없어요"
+        return f"정합 xy 오차 {r.max_desk_mm:.1f} mm"
 
     def update(self, frame_bgr, now: float) -> bool:
         """Check at most every period_s. True when the state changed."""

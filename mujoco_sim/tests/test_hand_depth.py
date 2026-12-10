@@ -172,16 +172,17 @@ def test_pinch_without_depth_is_refused_never_a_silent_height_drag(rig):
     assert _refusals(s) == ["no_depth"]
 
 
-def test_unverified_calibration_refuses_the_3d_pinch(rig):
+def test_the_calibration_check_does_not_stop_the_3d_pinch(rig):
+    """2026-12-07 user: "정합이 안맞는다고 손인식 못하고 그런건 없게해. 정합은 그냥 확인용으로 둬": markers off, not
+    seen or not set up - the pinch grabs and moves the point all the same, and a grab is not broken off."""
     s, d, cam, me, ctrl, W, H = rig
-    s.calib_state = "no_config"                # no fixed markers: the overlay / depth mapping is not verified
-    k = s.region_index("middle")
-    u, v = cam.project(s.path.points_m[k])[0][0]
-    fp = s.path.fingerprint
-    frames = [(hand(u / W, v / H, "open"), 900)] * 6 + [(hand(u / W, v / H, "pinch"), 900)] * 10
-    frames += [(hand((u + i) / W, v / H, "pinch"), 900 - 2 * i) for i in range(1, 16)]
-    _run(ctrl, s, d, me, W, H, frames)
-    assert s.path.fingerprint == fp and _refusals(s) == ["calib_unverified"]
+    for state in ("no_config", "moved", "not_visible", "unverified"):
+        s.calib_state = state
+        _, fp, u, v, z = _grab_and_move(rig)
+        assert s.path.fingerprint != fp or s.edit.dragging
+        _run(ctrl, s, d, me, W, H, [(hand(u / W, v / H, "open"), z)] * 6)
+        assert not s.edit.dragging and s.path.fingerprint != fp
+        assert "calib_unverified" not in _refusals(s)
 
 
 def _grab_and_move(rig, steps=20):

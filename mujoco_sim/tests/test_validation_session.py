@@ -86,7 +86,8 @@ def test_velocity_limit_is_enforced_on_final_trajectory(ctx, cfg, kin, q_ready, 
     va = c["joint_vel_acc"]
     assert (va.status == "PASS") == (va.details["qd_max_rad_s"] <= 0.2 * (1 + 1e-6))   # judged on the stretched spline
     ratio = slow["limits"]["joint_speed_plan_ratio"]
-    assert va.status == "PASS" and np.isclose(va.details["qd_max_rad_s"], 0.2 * ratio, rtol=1e-4)  # at cap x plan ratio
+    # at cap x plan ratio, up to one sample's share below it (a stretched segment has a whole number of samples)
+    assert va.status == "PASS" and 0.2 * ratio * 0.99 <= va.details["qd_max_rad_s"] <= 0.2 * ratio * (1 + 1e-6)
 
 
 def test_start_mismatch_fails(ctx, cfg, kin, q_ready, data):

@@ -166,7 +166,13 @@ class Session:
         # camera objects (real_objects.ObjectScanner, set by the app with --objects): the last scan and its state
         self.objects = None                   # scene_objects.SceneSnapshot
         self.objects_state, self.objects_error = "none", ""
-        self.object_scan = None               # () -> bool: the app starts a scan (camera pair -> Gemini)
+        self.objects_scan = 0                 # scans so far: the ids belong to one scan (cmd_remove_objects checks it)
+        self.objects_removed: list = []       # objects of this scan the user removed (voice "~ 지워")
+        self.object_scan = None              # () -> bool: the app starts a scan (camera pair -> Gemini)
+        self.live_objects = None             # live_objects.LiveFrame: the newest live masks + boxes (display only)
+        self.shape_tracker = None            # object_shapes.ShapeTracker: shapes of the live objects (display only)
+        self.live_hold = False               # live recognition held while the path is edited (the app sets it):
+                                             #   the last live frame stays drawn however old it is
         self.object_pc = None                 # scene_objects.PerceptionConfig the scan used (standoff above a target)
         self.route: dict | None = None        # the objects the current path goes through
         self.route_state, self.route_error = "none", ""      # none / planning / ready / failed
@@ -180,6 +186,9 @@ class Session:
         self._ws_cache: tuple = (None, None)  # (path fingerprint, PathWorkspace)
         self._ws_out = False                  # the current path had segments outside the map at the last update
         self._actor, self._request_id = "sim", ""
+        self._after_stop: tuple | None = None   # ("home" | "clear", request id): once the real arm has confirmed the
+                                                #   stop (cmd_go_home, cmd_clear_paths)
+        self._home_d = None                     # the MjData of the last cmd_go_home (its fallback is built in poll())
 
     # ------------------------------------------------------------------ workspace map preview (optional)
     def workspace_check(self):
@@ -372,7 +381,10 @@ class Session:
                          "path_dev_max_m": float(np.max(dev)),
                          "report_id": self.report.report_id if self.report else None, **met}
         self.last_exec = {"path": self.path, "goal": self.goal, "phase": self.phase, "status": ex.status,
-                          "kind": self.move_kind}
+                          "kind": self.move_kind,
+                          # an object route: the arm stays where it arrived and the next object is planned from there
+                          "objects": list(self.route["labels"]) if self.target_label == "objects" and self.route
+                          else None}
         if ex.status == "DONE":
             self.hold_q = d.qpos[self.idx.qpos].copy() if self.real_arm is not None else ex.traj.q_knots[-1].copy()
             # stopped and went back: back to that move's editing (outbound, edited return) - not a new question
@@ -526,9 +538,17 @@ class Session:
             self._emit(f"objects: scan failed ({self.objects_error})", "objects", ok=False)
             return
         self.objects, self.objects_state, self.objects_error = snapshot, "ready", error
+        self.objects_scan += 1                 # the ids (g0, u14, ...) are this scan's; a new scan renumbers them
+        self.objects_removed = []
         listed = ", ".join(f"{o.oid} {o.label}" + ("" if o.status == "ok" else f" ({o.status})")
                            for o in snapshot.objects if o.source == "gemini")
         self._emit(f"objects: {len(snapshot.objects)} found (scene {snapshot.version}): {listed}", "objects", ok=True)
+        if error:                              # depth found them, Gemini gave no names (timeout, network, quota)
+            carried = [o.label for o in snapshot.objects if o.mask_format == "previous_scan"]
+            self._emit(f"objects: no names from Gemini this scan ({error[:160]})"
+                       + (f"; names of the last good scan by position: {', '.join(carried)}" if carried else ""),
+                       "objects_unnamed", unknown=sum(o.source == "depth" for o in snapshot.objects),
+                       quota="429" in error, carried=carried)
 
     def objects_status(self) -> dict:
         snap = self.objects
@@ -536,12 +556,18 @@ class Session:
             {"id": o.oid, "label": o.label, "status": o.status,
              "height_cm": None if o.top_centre is None else round(float(o.top_centre[2]) * 100, 1)}
             for o in snap.objects if o.source == "gemini"]
+        removed = self.objects_removed
         return {"state": self.objects_state, "error": self.objects_error, "objects": listed,
                 "unknown_obstacles": 0 if snap is None else sum(o.source == "depth" for o in snap.objects),
-                "scene": "" if snap is None else snap.version}
+                "scene": "" if snap is None else snap.version, "scan": self.objects_scan,
+                "names_from_previous_scan": [] if snap is None else
+                [o.oid for o in snap.objects if o.mask_format == "previous_scan"],
+                "removed": [{"id": o.oid, "label": o.label} for o in removed if o.source == "gemini"],
+                "removed_unknown": sum(o.source == "depth" for o in removed)}
 
     def cmd_scan_objects(self) -> tuple[bool, str]:
-        """Key F / voice: look at the desk again (camera pair -> Gemini -> 3-D objects), in the background."""
+        """Key F / voice: look at the desk again (camera pair -> Gemini, or the next live frame with --seg yoloe ->
+        3-D objects), in the background."""
         if self.object_scan is None:
             self._emit("object scan refused: no camera objects (--objects)", "refused")
             return False, "NO_OBJECT_CAMERA"
@@ -551,7 +577,50 @@ class Session:
             self._emit("object scan refused: no colour + depth pair of one moment", "refused")
             return False, "NO_FRAME"
         self.objects_state, self.objects_error = "scanning", ""
-        self._emit("objects: scanning the desk (Gemini)", "objects_scan")
+        self._emit("objects: scanning the desk", "objects_scan")
+        return True, ""
+
+    def cmd_remove_objects(self, keep=None, remove=None, remove_unknown: bool = False,
+                           scan: int | None = None) -> tuple[bool, str]:
+        """Voice "A, B만 남기고 다 지워" (keep: every other object, named or unknown, goes) / "A 지워", "하얀 상자 지워"
+        (remove: those ids; remove_unknown: every unnamed depth obstacle). Only the current scan's list changes: what
+        is removed is no longer drawn nor avoided by routes planned after this; the next scan finds everything again.
+        A path planned before keeps the obstacles it was checked against. scan: the scan the caller took the ids
+        from (objects_status()["scan"]); another scan since then numbers the objects differently -> refused."""
+        from dataclasses import replace
+        snap = self.objects
+        if snap is None:
+            self._emit("remove objects refused: no objects yet (scan the desk first)", "refused")
+            return False, "NO_OBJECTS"
+        if self.objects_state == "scanning":
+            self._emit("remove objects refused: a scan is running (its result replaces the list)", "refused")
+            return False, "SCANNING"
+        if scan is not None and int(scan) != self.objects_scan:
+            self._emit(f"remove objects refused: ids from scan {scan}, the desk was scanned again "
+                       f"(scan {self.objects_scan})", "refused")
+            return False, "STALE_OBJECTS"
+        if (keep is not None and remove is not None) or (keep is None and remove is None and not remove_unknown):
+            self._emit("remove objects refused: give either the objects to keep or the ones to remove", "refused")
+            return False, "BAD_OBJECTS"
+        by_id = {o.oid: o for o in snap.objects}
+        ids = [str(i) for i in (keep if keep is not None else remove or [])]
+        if any(i not in by_id for i in ids):
+            self._emit(f"remove objects refused: unknown object id in {ids}", "refused")
+            return False, "NO_SUCH_OBJECT"
+        if keep is not None:
+            gone = [o for o in snap.objects if o.oid not in ids]
+        else:
+            gone = [o for o in snap.objects if o.oid in ids or (remove_unknown and o.source == "depth")]
+        if not gone:
+            return False, "NOTHING_TO_REMOVE"
+        self.objects = replace(snap, objects=[o for o in snap.objects if not any(o is g for g in gone)])
+        self.objects_removed = self.objects_removed + gone
+        named = [f"{o.oid} {o.label}" for o in gone if o.source == "gemini"]
+        n_unknown = sum(o.source == "depth" for o in gone)
+        self._emit(f"objects removed: {', '.join(named + ([f'{n_unknown} unknown'] if n_unknown else []))} "
+                   f"(scene {snap.version} -> {self.objects.version}; a new scan finds them again)",
+                   "objects_removed", removed=[o.oid for o in gone], labels=[o.label for o in gone if o.source == "gemini"],
+                   unknown=n_unknown, scene_version=self.objects.version)
         return True, ""
 
     def cmd_object_route(self, ids, d) -> tuple[bool, str]:
@@ -560,7 +629,7 @@ class Session:
         map. Planned in a worker thread (own IK / collision data; the main loop keeps the real arm's link alive) and
         installed by poll_route(); then edit mode on and pre-validation, so "이대로 가자" can run it at once."""
         import threading
-        from .scene_objects import goal_above
+        from .scene_objects import goal_above, objects_under
         if self.state == "EXECUTING" or (self.state == "VALIDATING" and not self.prevalidate):
             self._emit(f"object route refused in {self.state}", "refused")
             return False, "BUSY"
@@ -579,30 +648,49 @@ class Session:
             self._emit("object route refused: a chosen object has no measured top", "refused")
             return False, "OBJECT_NOT_MEASURED"
         goals = [goal_above(by_id[i], self.object_pc) for i in ids]
+        st = self.robot_state(d)
+        # the object the gripper is above now (it arrived there: "물병 갔다가 큐브로"): like a target, its measured
+        # top with the target clearance - its inflated box would hold the arm already and nothing could leave it
+        here = objects_under(snap, st.tcp.p_m)
+        if ids[0] in here and float(np.hypot(*(goals[0][:2] - st.tcp.p_m[:2]))) < 0.01:   # the last route ended there
+            if len(ids) == 1:
+                self._emit(f"object route refused: the gripper is already above {by_id[ids[0]].label}", "refused")
+                return False, "ALREADY_THERE"
+            ids, goals = ids[1:], goals[1:]
         boxes = []
         for name, lo, hi in snap.boxes():
-            if name in ids:                    # a target: its measured top, not the inflated one (the goal is above)
+            if name in ids or name in here:    # a target: its measured top, not the inflated one (the goal is above)
                 hi = np.array([hi[0], hi[1], float(by_id[name].top_centre[2])])
             boxes.append((name, lo, hi))
-        version = f"{snap.version}:{'>'.join(ids)}"
-        st = self.robot_state(d)
+        version = f"{snap.version}:{'>'.join(ids)}" + (f"@{'+'.join(here)}" if here else "")
         labels = [by_id[i].label for i in ids]
-        clearances = {i: self.target_clearance_m for i in ids}
+        clearances = {i: self.target_clearance_m for i in [*ids, *here]}
         cfg, m, idx, wmap = self.cfg, self.m, self.idx, self.workspace_map
 
         def job():
             from .collision import CollisionChecker
-            from .detour import Planner, plan_route
+            from .detour import Planner, lift_goal, plan_route
             from .obstacles import EnvironmentChecker
             try:
                 env = EnvironmentChecker(cfg, boxes, clearance_m=0.01, version=version, clearances=clearances)
                 planner = Planner(cfg, Kinematics(m, idx, cfg["ik"]), CollisionChecker(m, idx), env, wmap)
-                res = plan_route(planner, st.tcp, st.q_rad, goals)
+                # a stop the arm cannot take beside a tall neighbour is raised (up to 4 cm more), never skipped
+                lifted = [lift_goal(planner, st.q_rad, g) for g in goals]
+                raised = [{"id": i, "label": by_id[i].label, "height_cm": round((self.object_pc.standoff_m + ex) * 100),
+                           "because_of": by_id[b].label if b in by_id else b}
+                          for i, (g, ex, b) in zip(ids, lifted) if ex > 0]
+                blocked = [{"id": i, "label": by_id[i].label, "because_of": by_id[b].label if b in by_id else b}
+                           for i, (g, ex, b) in zip(ids, lifted) if ex == 0 and b]
+                req = self._route_request
+                if req is not None:
+                    req["goals"], req["raised"], req["blocked"] = [g for g, _, _ in lifted], raised, blocked
+                res = plan_route(planner, st.tcp, st.q_rad, [g for g, _, _ in lifted])
                 self._route_result = {"res": res, "env": env, "up": planner.dc.approach_up_m}
             except Exception as exc:          # noqa: BLE001 - reported as a failed plan
                 self._route_result = {"res": None, "error": f"{type(exc).__name__}: {exc}"}
-        self.route_state, self.route_error = "planning", ""
-        self._route_request = {"ids": ids, "labels": labels, "goals": goals, "q0": st.q_rad.copy()}
+        self.route_state, self.route_error, self.route_blocked = "planning", "", []
+        self._route_request = {"ids": ids, "labels": labels, "goals": goals, "q0": st.q_rad.copy(),
+                               "from": [by_id[i].label for i in here]}
         self._route_result = None
         self._route_job = threading.Thread(target=job, name="object-route", daemon=True)
         self._route_job.start()
@@ -620,6 +708,10 @@ class Session:
         if res is None or res.path is None:
             self.route_state = "failed"
             self.route_error = r.get("error") or (res.reason if res is not None else "no plan")
+            for b in req.get("blocked", []):           # say which object is in the way, by name
+                self.route_error = f"{b['label']}: the arm over it comes too close to {b['because_of']}; " \
+                                   + self.route_error
+            self.route_blocked = req.get("blocked", [])
             self.last_plan = res
             self._emit(f"object route: no path ({self.route_error})", "plan", ok=False)
             return
@@ -646,7 +738,7 @@ class Session:
             self.route_state, self.route_error = "failed", self.message
             return
         self.route = {"ids": req["ids"], "labels": req["labels"], "goals_m": [np.round(x, 4).tolist() for x in req["goals"]],
-                      "plan": res.chosen}
+                      "plan": res.chosen, "raised": req.get("raised", []), "from": req.get("from", [])}
         self.route_state, self.route_error = "ready", ""
         self._emit(f"planned route {text}: {res.chosen} ({len(res.candidates)} candidates, {res.elapsed_s:.1f} s)",
                    "plan", ok=True, plan=res.summary(), route=self.route)
@@ -771,7 +863,8 @@ class Session:
                 "at_base": self.at_base(d) if d is not None else None}
 
     def cmd_return(self, d) -> bool:
-        """H: one-way path from the actual current TCP back to the ready TCP (needs S, V, Y like any path)."""
+        """The step-by-step HOME path (scripts/headless_demo.py): up and over from the actual TCP to the ready TCP, then
+        S, V, Y like any path. Key H, the page and 쿠옹이 use cmd_go_home (any state, straight first, runs by itself)."""
         if self.state not in ("HOLD", "DONE", "ABORTED"):
             self._emit(f"H ignored in {self.state}", "refused")
             return False
@@ -789,6 +882,140 @@ class Session:
         self._set("GENERATED", f"return path to ready from current TCP {np.round(st.tcp.p_m, 3).tolist()}",
                   "return_path")
         return True
+
+    HOME_TOL_M = 0.003                        # the TCP this close to HOME's: already there, nothing moves
+
+    def cmd_go_home(self, d, request_id: str = "home") -> tuple[bool, str]:
+        """H, the page's 홈으로 button and 쿠옹이 "홈으로 가", in any state (2026-12-07 user: "홈자세로 돌아가는건 조건없이
+        언제든 돌아갈 수 있게 해줘"). Whatever is going on is dropped: a drag, the edits, a validation, a route being
+        planned. A run is stopped first (the real arm: HOME follows once it has confirmed the stop). Then the HOME
+        path from the actual TCP (_home_path: one straight segment first, "다른곳 들르지말고 바로 홈으로 직선경로 만드는걸
+        우선으로"; up and over if the straight one cannot be made or fails its validation) is validated and runs by
+        itself if it passes: no S / V / Y. The validation itself stays (collisions, joint limits, the dry run) and so
+        does the real arm's own check; when the fallback fails too, nothing runs and it is shown like any failed
+        path. A real arm that is not armed or not linked cannot move: refused with its reason."""
+        if self.state == "EXECUTING":
+            if self.move_kind == "return_home":
+                return True, "ALREADY_GOING_HOME"
+            if self.real_arm is not None:          # the run ends with the arm's confirmation (or its timeout)
+                self._after_stop = ("home", request_id)
+                self.executor.request_stop("HOME requested")
+                self._emit("stop sent to the real arm: HOME follows once it has stopped", "stop_requested")
+                return True, "STOPPING"
+            self.executor._abort("HOME requested")
+            self._finish_execution(d)
+        if self.real_arm is not None and (why := self.real_arm.gate()):
+            self._emit(f"HOME refused: {why}", "refused")
+            return False, "ARM_NOT_ARMED" if self.real_arm.up and self.real_arm.fresh() else "ARM_DISCONNECTED"
+        if self.edit is not None and self.edit.dragging:
+            self.edit_cancel()
+        if self._route_request is not None:        # a route being planned: its result is not installed
+            self._route_request = None
+            self.route_state, self.route_error = "failed", "cancelled: going HOME"
+        self.prevalidate = False
+        self._home_d = d
+        st = self.robot_state(d)
+        if float(np.linalg.norm(st.tcp.p_m - self.ready_pose.p_m)) < self.HOME_TOL_M:
+            self._invalidate("already at HOME")
+            self._emit("HOME: already there", "at_home")
+            return True, "AT_HOME"
+        self._invalidate("going HOME")
+        return self._start_home(d, st, request_id, straight=True)
+
+    def _home_path(self, st, straight: bool) -> CartesianPath:
+        """HOME from the actual TCP: one straight segment to HOME's TCP (2026-12-07 user: "홈포즈로 돌아가자 하면
+        다른곳 들르지말고 바로 홈으로 직선경로 만드는걸 우선으로"), or up to the approach height first and then over
+        (paths.return_path, the fallback)."""
+        if straight:
+            return straight_path("return_ready", st.tcp, st.q_rad, self.ready_pose.p_m, self.cfg,
+                                 meta={"goal": self.ready_pose.p_m.round(5).tolist(), "home": "straight"},
+                                 goal_axis=self.ready_pose.tool_axis)
+        path = return_path(st.tcp, st.q_rad, self.ready_pose, self.cfg)
+        path.meta["home"] = "lift"
+        return path
+
+    def _start_home(self, d, st, request_id: str, straight: bool) -> tuple[bool, str]:
+        try:
+            path = self._home_path(st, straight)
+        except PathGenerationError as exc:
+            if straight:
+                self._emit(f"HOME: no straight path ({exc}); up and over instead", "home_fallback")
+                return self._start_home(d, st, request_id, straight=False)
+            self._set_path(None)
+            self._set("HOLD", f"HOME path failed: {exc}", "return_path")
+            return False, "NO_PATH"
+        self._set_path(path)
+        self.target, self.target_label = None, "HOME"
+        self.goal = Goal(self.ready_pose.p_m, self.ready_pose.tool_axis, "ready")
+        self.phase, self.move_kind, self._resume_dir = "return", "return_home", None
+        self._path_builder = lambda st_, k=straight: self._home_path(st_, k)
+        self._set("GENERATED", f"HOME path ({'straight' if straight else 'up and over'}) from the current TCP "
+                  f"{np.round(st.tcp.p_m, 3).tolist()}", "return_path")
+        if not (self.cmd_select() and self.cmd_validate(d, auto_run_request=request_id)):
+            return False, "REFUSED"
+        return True, ""
+
+    def _home_fallback(self, rep) -> bool:
+        """The straight HOME path failed its validation: try up and over once, with the same auto-run (no FAILED
+        state, no cancelled booking in between: the user asked for HOME, not for that line)."""
+        a, d = self.auto_run, self._home_d
+        if self.move_kind != "return_home" or self.path is None or self.path.meta.get("home") != "straight" \
+                or a is None or d is None:
+            return False
+        self._emit(f"HOME: the straight path failed ({'; '.join(rep.blocking()[:2])}); up and over instead",
+                   "home_fallback")
+        self.auto_run = None                       # booked again for the fallback's own validation
+        self._invalidate("straight HOME path failed")
+        self._start_home(d, self.robot_state(d), a.request_id, straight=False)
+        return True
+
+    def _maybe_after_stop(self, d) -> None:
+        """Main loop: HOME / clearing asked for while the real arm was running - once it has stopped."""
+        if self._after_stop is not None and self.state != "EXECUTING":
+            (what, rid), self._after_stop = self._after_stop, None
+            with self.acting("voice" if rid not in ("home", "clear") else self._actor, rid):
+                if what == "home":
+                    self.cmd_go_home(d, rid)
+                else:
+                    self.cmd_clear_paths(d, rid)
+
+    def cmd_clear_paths(self, d, request_id: str = "clear") -> tuple[bool, str]:
+        """쿠옹이 "경로 다 지워줘" (2026-12-07 user: "경로 다 지우고 처음으로 돌아가는 기능도 추가해줘. 경로 다 지워줘 이러면
+        다 지워지게"): back to the screen the simulator starts with - HOLD, no target, no path. Every path goes: the
+        current one with its edits, the outbound / return paths kept for "돌아가", an object route (one being planned
+        too), a validation and its auto-run, the red failure marks, the route's obstacle scene. The arm stays where it
+        is (HOME is cmd_go_home); a run is stopped first (the real arm: cleared once it has confirmed the stop). The
+        camera objects stay (removing them is cmd_remove_objects); so do the demo stations' visits.
+        -> (True, "") cleared, (True, "NOTHING") nothing to clear, (True, "STOPPING") the real arm first."""
+        if self.state == "EXECUTING":
+            if self.real_arm is not None:
+                self._after_stop = ("clear", request_id)
+                self.executor.request_stop("paths cleared")
+                self._emit("stop sent to the real arm: the paths are cleared once it has stopped", "stop_requested")
+                return True, "STOPPING"
+            self.executor._abort("paths cleared")
+            self._finish_execution(d)
+        if self.edit is not None and self.edit.dragging:
+            self.edit_cancel()
+        if self.path is None and self.route is None and self.last_exec is None and self.target is None \
+                and self._route_request is None and self.state == "HOLD":
+            return True, "NOTHING"
+        self._route_request = None                 # a route being planned: its result is not installed
+        self.route, self.route_state, self.route_error, self.route_blocked = None, "none", "", []
+        self.prevalidate = False
+        self._invalidate("paths cleared")
+        self._set_path(None)
+        self._pointed_redo = []
+        self.target, self.goal, self.target_label, self.ab = None, None, "", None
+        self._path_builder, self.last_plan = None, None
+        self.phase, self.move_kind, self._resume_dir = "outbound", "outbound", None
+        self.last_exec = self.outbound_exec = self.outbound_edit = self.outbound_goal = None
+        self.return_exec = self.return_edit = self.return_goal = None
+        self._saved_pointed = {}
+        self._set("HOLD", "all paths cleared; N: new target", "paths_cleared")
+        if self.env is not None:                   # the last route's obstacle scene (none at start)
+            self.set_scene(None, "paths cleared")
+        return True, ""
 
     # ------------------------------------------------------------------ return phase and resume after a stop
     @staticmethod
@@ -978,6 +1205,8 @@ class Session:
         if rep.execution_allowed:
             self._set("PASSED", f"{rep.summary()} (duration {rep.trajectory.duration:.2f} s); Y: approve & run",
                       "validation", report=rep.to_dict())
+        elif self._home_fallback(rep):
+            return
         else:
             self.edit_mode = True        # back to editing: the path stays, failures stay visible
             rd = rep.to_dict()
@@ -1097,6 +1326,7 @@ class Session:
         report when the robot drifted (e.g. pushed in the viewer)."""
         self.poll()
         self.poll_route(d)
+        self._maybe_after_stop(d)
         self._maybe_auto_run(d)
         self.maybe_prevalidate(d)
         if self.stations:
@@ -1352,7 +1582,7 @@ class Session:
                "phase": self.phase,
                "last_exec": None if self.last_exec is None else
                {"phase": self.last_exec["phase"], "status": self.last_exec["status"],
-                "kind": self.last_exec.get("kind")},
+                "kind": self.last_exec.get("kind"), "objects": self.last_exec.get("objects")},
                "can_undo": bool(ed is not None and ed.editor.can_undo),
                "can_redo": bool(ed is not None and ed.editor.can_redo),
                "validation_token": self._token,
@@ -1365,7 +1595,8 @@ class Session:
         if self.object_scan is not None or self.objects is not None:
             out["objects"] = self.objects_status()
             out["route"] = self.route
-            out["route_state"], out["route_error"] = self.route_state, self.route_error[:160]
+            out["route_state"], out["route_error"] = self.route_state, self.route_error[:240]
+            out["route_blocked"] = getattr(self, "route_blocked", [])
         if self.stations:
             out["stations"] = self.stations_status()
             out["stations"]["at_base"] = self._at_base
@@ -1384,7 +1615,7 @@ class Session:
     def handle_key(self, key: str, d) -> None:
         key = key.upper()
         {"N": lambda: self.cmd_new_target(d), "S": self.cmd_select, "V": lambda: self.cmd_validate(d),
-         "Y": lambda: self.cmd_approve(d), "H": lambda: self.cmd_return(d), "E": self.toggle_edit_mode,
+         "Y": lambda: self.cmd_approve(d), "H": lambda: self.cmd_go_home(d), "E": self.toggle_edit_mode,
          "G": lambda: self.cmd_vision_target(d), "F": self.cmd_scan_objects,
          "X": lambda: self.cmd_cancel(d), "U": lambda: self._edit_history("undo"),
          "R": lambda: self._edit_history("redo"), "O": lambda: self._edit_history("reset")}.get(key, lambda: None)()

@@ -146,20 +146,27 @@ class Planner:
             return PlanResult(None, "", "the robot's present pose is already within the clearance of an obstacle "
                               "(nothing is planned from there)", [], time.monotonic() - t0)
         r = self.kin.solve_ik(goal, DOWN, q0)
-        if r.pos_err_m <= self.ik_tol[0] and not self.env.check(r.q).ok():
-            return PlanResult(None, "", "the goal pose itself is too close to an obstacle (raise the standoff)", [],
-                              time.monotonic() - t0)
+        e = self.env.check(r.q) if r.pos_err_m <= self.ik_tol[0] else None
+        if e is not None and not e.ok():
+            return PlanResult(None, "", f"the goal pose itself is too close to an obstacle ({e.slack_obstacle}, "
+                              f"{e.slack_body}) (raise the standoff)", [], time.monotonic() - t0)
+        # the choice is "direct" if it passes, else the shortest passing candidate: so the paths (cheap) are made
+        # first and checked (about 2 s each) direct first, then shortest first, stopping at the first that passes.
+        # Same choice as checking all of them (2026-11-23: 26 candidates a leg, 147 s for "테이프 찍고 빨간 큐브로")
+        made = []
         for name, wps in self.candidates(start, q0, goal):
             path = self._path(name, start, q0, wps)
             if path is None:
                 rows.append({"name": name, "ok": False, "why": "path generation"})
-                continue
+            else:
+                made.append((name, path))
+        made.sort(key=lambda np_: (np_[0] != "direct", float(np_[1].length_m)))
+        for name, path in made:
             c = self.quick_check(path, q0)
             rows.append({"name": name, **{k: v for k, v in c.items() if k != "q_end"}})
             if c["ok"]:
                 passing.append((name, path, c))
-                if name == "direct":
-                    break
+                break
         if not passing:
             path, why = self._rrt(start, q0, goal, rows)
             if path is not None:
@@ -249,6 +256,24 @@ def concat_paths(legs: list, start_q) -> CartesianPath:
     meta = {"planner": [leg.meta.get("planner", "") for leg in legs], "legs": len(legs)}
     return CartesianPath(legs[0].path_id, "initial", WORLD, np.vstack(P), np.vstack(A), tuple(sorted(set(wp))),
                          np.asarray(start_q, float).copy(), meta)
+
+
+def lift_goal(planner: Planner, q0, goal, max_extra_m: float = 0.04, step_m: float = 0.01):
+    """The lowest stop over a target the arm can stand at: the goal itself, else up to max_extra_m higher in step_m
+    steps (2026-11-23: 1 cm above the red cube, the forearm came within ~1 cm of the 17 cm bottle beside it; from
+    3-4 cm up it clears). -> (goal, extra_m, what blocked the goal itself or "")."""
+    goal = np.asarray(goal, float)
+    blocker = ""
+    for k in range(int(round(max_extra_m / step_m)) + 1):
+        g = goal + [0.0, 0.0, k * step_m]
+        r = planner.kin.solve_ik(g, DOWN, q0)
+        if r.pos_err_m > planner.ik_tol[0]:
+            continue
+        e = planner.env.check(r.q)
+        if e.ok(planner.dc.plan_margin_m):
+            return g, k * step_m, blocker
+        blocker = blocker or e.slack_obstacle
+    return goal, 0.0, blocker
 
 
 def plan_route(planner: Planner, start, q0, goals) -> PlanResult:

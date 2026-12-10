@@ -149,3 +149,68 @@ def test_marker_monitor_needs_agreeing_checks(calib):
     mon.apply(r("not_visible"), 8.5)
     mon.apply(r("not_visible"), 9.0)
     assert mon.state == "moved"                                            # stays until the markers agree again
+
+
+def test_the_badge_shows_the_xy_error_only(calib):
+    """2026-12-07 user: "오른쪽 위 정합은 xy기준 위치 오차만 보여줘": one number in mm, whatever the state."""
+    from types import SimpleNamespace as NS
+    from pinch_sim.app import calib_text
+    from pinch_sim.pac_calib import MarkerMonitor, PacVisionCamera
+    mon = MarkerMonitor(PacVisionCamera.load(calib[0]), None)
+    assert mon.text() == "정합 xy 오차: 기준 표지 설정 없음"
+    mon.mset, mon.state = object(), "checking"
+    assert mon.text() == "정합 xy 오차: 확인 중"
+    for state in ("verified", "moved"):
+        mon.apply(NS(state=state, max_desk_mm=3.24, max_pixel_px=7.0), 0.0)
+        assert mon.text() == "정합 xy 오차 3.2 mm" and "px" not in calib_text(mon.state, mon)
+    mon.apply(NS(state="not_visible", max_desk_mm=None, max_pixel_px=None), 1.0)
+    assert mon.text() == "정합 xy 오차: 기준 표지가 안 보여요"
+    mon.apply(NS(state="verified", max_desk_mm=12.0, max_pixel_px=1.0), 2.0)
+    assert calib_text("unverified", mon) == "정합 xy 오차 12.0 mm · 리허설용 보정"
+
+
+def test_check_marker_where_it_was_at_calibration(calib, tmp_path):
+    """Marker 5's reference = its place on the calibration's own still image, put on the desk with that calibration
+    (not markers.yaml's base_m): a yellow dot there, and the marker check measures against it."""
+    import cv2
+    import yaml
+    from pac_vision.markers import detect, verify
+    from pac_vision.session import load_cam2base
+    from pinch_sim.canvas import CALIB_POINT_COLOR, cal_to_world, draw_calib_points, world_to_cal
+    from pinch_sim.pac_calib import MarkerMonitor, PacVisionCamera, markers_at_calibration
+    f0, (w, h) = calib
+    conv = load_cam2base(f0)
+    p_true = np.array([0.05, -0.06, 0.0])                       # where marker 5 lay on the desk at calibration
+    u, v = np.round(conv.base_to_pixel(p_true[None], rgb_size=(w, h)).reshape(2)).astype(int)
+    img = np.full((h, w, 3), 255, np.uint8)
+    mk = cv2.aruco.generateImageMarker(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50), 5, 40)
+    img[v - 20:v + 20, u - 20:u + 20] = mk[..., None]           # centre on pixel (u - 0.5, v - 0.5)
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    doc = yaml.safe_load(f0.read_text())
+    doc["session_file"] = "data/sessions/s.npz"                 # relative to pac_vision (the config's parent)
+    f = cfg_dir / "cam2base.yaml"
+    f.write_text(yaml.safe_dump(doc))
+    (tmp_path / "data" / "sessions").mkdir(parents=True)
+    np.savez(tmp_path / "data" / "sessions" / "s.npz", rgb=img)
+    (cfg_dir / "markers.yaml").write_text(yaml.safe_dump(
+        {"dictionary": "DICT_4X4_50", "min_visible": 1, "markers": {5: {"base_m": [-0.3, 0.3, 0.0]}}}))
+
+    pts = markers_at_calibration(f)
+    assert [n for n, _ in pts] == ["5"]
+    cam = PacVisionCamera.load(f, w, h)
+    drawn = world_to_cal(cam.desk_point(u - 0.5, v - 0.5))         # the drawn square's centre on the desk
+    assert np.linalg.norm(pts[0][1] - drawn) < 0.001 and np.linalg.norm(pts[0][1] - p_true) < 0.005
+    canvas = np.full((h, w, 3), 255, np.uint8)
+    draw_calib_points(canvas, cam, pts)
+    (du, dv), = np.round(cam.project(cal_to_world(pts[0][1]))[0]).astype(int)
+    assert abs(du - u) <= 1 and abs(dv - v) <= 1
+    assert tuple(int(c) for c in canvas[dv, du]) == CALIB_POINT_COLOR
+    mon = MarkerMonitor(cam, cfg_dir / "markers.yaml", at_calibration=pts)
+    assert np.allclose(mon.mset.markers[5], pts[0][1])            # not markers.yaml's (-0.3, 0.3)
+    res = verify(conv, mon.mset, detect(img, "DICT_4X4_50"), rgb_size=(w, h))
+    assert res.state == "verified"                                # the same scene as at calibration passes
+
+    doc["session_file"] = "data/sessions/missing.npz"
+    f.write_text(yaml.safe_dump(doc))
+    assert markers_at_calibration(f) == []

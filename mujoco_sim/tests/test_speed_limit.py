@@ -43,14 +43,40 @@ def test_multi_joint_motion_is_stretched_by_one_factor(cfg):
     traj, info = build_trajectory(timing, ik, cfg)
     _, q, qd, _ = traj.dense(cfg["timing"]["dt_check_s"])
     peak = np.abs(qd).max(0)
-    assert np.isclose(peak.max(), joint_speed_plan_rad_s(cfg), rtol=1e-4)      # fastest joint at the target
+    # fastest joint at the target: the stretched segment has a whole number of samples (rounded up), so at most
+    # one sample's share (1/n, n = 483 here) below it
+    n = len(traj.t_knots) - 1
+    assert joint_speed_plan_rad_s(cfg) * (1 - 1.0 / n) <= peak.max() <= joint_speed_plan_rad_s(cfg) * (1 + 1e-6)
     assert peak.max() <= joint_speed_max_rad_s(cfg)
     nz = np.abs(amp) > 0
     assert np.allclose(peak[nz] / peak[nz].max(), np.abs(amp)[nz] / np.max(np.abs(amp)), rtol=1e-3)  # ratios kept
     assert peak[3] == 0.0 and peak[5] == 0.0                      # idle joints stay idle
     assert np.allclose(q[-1], amp) and np.allclose(qd[-1], 0, atol=1e-9)       # all arrive together, at rest
     unscaled = 1.875 * 1.0                                         # min-jerk peak of the 1 rad joint in 1 s
-    assert np.isclose(traj.time_scale, unscaled / joint_speed_plan_rad_s(cfg), rtol=1e-3)
+    assert np.isclose(traj.time_scale, unscaled / joint_speed_plan_rad_s(cfg), rtol=1.0 / n + 1e-3)
+
+
+def test_each_segment_between_stops_gets_its_own_factor(cfg):
+    """2026-11-23 ("속도 제한 풀어"): a fast move and a slow one, each from rest to rest. Only the fast one is
+    stretched; before, the slow one was stretched by the same factor (whole path 2 x 4.8 s instead of 4.8 + 1 s)."""
+    cfg = with_overrides(cfg, limits={"qdd_max_rad_s2": 1e6})
+    dt, T = 0.01, 1.0
+    u = np.arange(1, 101) / 100
+    fast, slow = np.array([1.0, -0.5, 0, 0, 0, 0]), np.array([0.05, 0, 0, 0, 0, 0])
+    q = np.vstack([np.zeros(6), np.outer(min_jerk(u), fast), fast + np.outer(min_jerk(u), slow)])
+    t = np.arange(len(q)) * dt
+    timing = CartesianTiming(t, np.zeros((len(t), 3)), np.tile([0, 0, -1.0], (len(t), 1)), [0.0, T, 2 * T])
+    ik = IKTrack(q, np.ones(len(t), bool), np.zeros(len(t)), np.zeros(len(t)), np.zeros(len(t)), None)
+    traj, info = build_trajectory(timing, ik, cfg)
+    k_fast = 1.875 / joint_speed_plan_rad_s(cfg)                   # min-jerk peak of 1 rad in 1 s / target
+    assert np.isclose(traj.duration, k_fast + T, atol=0.02)          # the slow move keeps its 1 s
+    assert info["retime"][-1]["segment_scales"][1] == 1.0
+    _, qq, qd, _ = traj.dense(cfg["timing"]["dt_check_s"])
+    assert np.abs(qd).max() <= joint_speed_plan_rad_s(cfg) * (1 + 1e-6)
+    dk = np.diff(traj.t_knots)
+    assert np.allclose(dk, dt)                                       # knots stay uniform (validation's timing check)
+    i_stop = int(np.argmin(np.abs(traj.t_knots - (traj.duration - T))))
+    assert np.allclose(traj.q_knots[i_stop], fast) and np.allclose(qq[-1], fast + slow)   # stops kept exactly
 
 
 def test_motion_within_the_cap_is_not_slowed(cfg):

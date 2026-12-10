@@ -12,9 +12,9 @@ The hand stands in for the mouse on the monitor image, so it goes through the sa
       - with a depth camera (`HandController(depth=HandDepth(...))`): the grabbed point follows the hand's
         3-D motion since the pinch closed, 1:1 (hand_depth.py). The path changes only after the hand moved
         `start_m`; a pinch opened before that only selects the point (like a click).
-        A 3-D grab needs a verified camera calibration (session.calib_state, fixed markers) and a depth measured
-        at the fingers in THIS frame, in sync with the colour frame. Otherwise nothing is grabbed and the reason is
-        shown and sent as a "hand_refused" event - never a silent switch to the 2-D height drag. Depth lost during
+        A 3-D grab needs a depth measured at the fingers in THIS frame, in sync with the colour frame (the camera
+        calibration check does not gate it: 2026-12-07 user, "정합은 그냥 확인용"). Otherwise nothing is grabbed and
+        the reason is shown and sent as a "hand_refused" event - never a silent switch to the 2-D height drag. Depth lost during
         a drag freezes the preview; after `lost_cancel_s` the drag is cancelled (path restored), and opening the
         pinch while the depth is missing cancels instead of keeping a frozen preview.
       - without a depth camera (a webcam, explicit 2-D mode shown on screen): like the mouse - the point moves on
@@ -101,7 +101,6 @@ def classify(landmarks, w: int, h: int, pinched: bool, cfg: HandConfig) -> Gestu
 
 REFUSAL_TEXT = {
     "not_edit_mode": "수정 모드가 아니에요 - E 또는 '쿠옹아, 경로 수정할래'",
-    "calib_unverified": "정합 미검증: 3D 핀치 꺼짐 (마우스로 고칠 수 있어요)",
     "no_depth": "깊이를 못 읽었어요: 손을 카메라에서 조금 떨어뜨려 주세요",
     "rgb_depth_out_of_sync": "깊이와 영상 시각이 안 맞아요: 다시 집어 주세요",
     "depth_stream_stopped": "깊이 카메라가 멈췄어요",
@@ -149,8 +148,6 @@ class HandController:
         editing = bool(session.edit_mode)
         if self.grabbing and not editing:                 # edit mode switched off (E, voice) during a grab
             self._abort(mouse_editor, session, "edit_mode_off")
-        elif self.grab3d is not None and session.calib_state != "verified":   # the camera moved during a grab
-            self._abort(mouse_editor, session, "calib_unverified")
         if g is None:                                     # hand lost: never a release
             if self._missing_since is None:
                 self._missing_since = now
@@ -241,8 +238,6 @@ class HandController:
         if self.depth is None:                             # explicit webcam mode: height only, shown on screen
             self.grab3d = None
             return bool(mouse_editor.press(session, d, x, y))
-        if session.calib_state != "verified":
-            return self._refuse(session, "calib_unverified", session.calib_state or "no calibration")
         if self.depth.raw is None:                         # the fingers were not measured in this frame
             why = self.depth.reason
             return self._refuse(session, why if why in REFUSAL_TEXT else "no_depth", why)

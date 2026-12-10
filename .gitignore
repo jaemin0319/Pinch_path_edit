@@ -1,6 +1,8 @@
 # 가상환경 (setup.sh가 각 lock 파일로 만든다)
 .venv/
 .venv-voice/
+.venv-seg/
+.venv-shape/
 # 외부 드라이버 (setup.sh가 고정 커밋으로 받는다: Orbbec ros2_astra_camera의 OpenNI2 redist)
 vendor/
 .pytest_cache/

@@ -18,6 +18,13 @@ Protocol (one JSON object per message, multiprocessing.connection framing + HMAC
   client  : {"v":1, "type":"client_state", "text":str}            (voice -> sim: one short hint to draw)
   chat    : {"v":1, "type":"chat", "role":"user"|"kuong", "text":str}   (voice -> sim: conversation bubbles;
             what the user said/typed and what 쿠옹이 says - never function names, JSON or settings)
+            optional "key":str, "partial":bool - the bubble with the same key is rewritten in place (the user's words
+            while they speak, partial = still speaking), not appended again
+  typed   : {"v":1, "type":"user_text", "text":str}               (sim -> voice: a line typed in the page's chat box;
+            the voice process takes it as the user's next turn, like a line typed in its terminal - 2026-12-07 user:
+            "시뮬상에서 채팅을 쳐도 대화 가능하게". The bubble comes back as a "chat" message from the voice process)
+  mute    : {"v":1, "type":"mic_mute", "on":bool}                  (sim -> voice: the page's mute button; muted = no voice
+            input, typed lines still go. Sent when it changes and right after hello - 2026-12-07 user: "음소거 버튼")
 The socket directory is created 0700, the per-run authkey file 0600 (both under $XDG_RUNTIME_DIR).
 """
 from __future__ import annotations
@@ -35,10 +42,14 @@ from pathlib import Path
 PROTOCOL = 1
 # commands whose request must name the state revision it was decided on (stale answers are refused)
 REV_CHECKED = ("start_edit", "continue_edit", "undo_last_edit", "reset_to_original", "use_current_path",
-               "new_target", "return_home", "move_point", "redo_last_edit", "return_reverse", "edit_return", "resume",
+               "new_target", "move_point", "redo_last_edit", "return_reverse", "edit_return", "resume",
                "vision_target", "station_target", "object_route")
-# no revision check: always safe / read-only / link bookkeeping
-UNCHECKED = ("stop", "status", "cancel_auto_run", "save_paths", "scan_objects")
+# no revision check: always safe / read-only / link bookkeeping. remove_objects does not depend on the path: it is
+# bound to the object scan its ids came from instead (field "scan", Session.cmd_remove_objects). return_home: HOME
+# in any state, whatever changed since (2026-12-07 user: "홈자세로 돌아가는건 조건없이 언제든"; Session.cmd_go_home).
+# clear_paths: every path goes, whatever it is now ("경로 다 지워줘 이러면 다 지워지게"; Session.cmd_clear_paths)
+UNCHECKED = ("stop", "status", "cancel_auto_run", "save_paths", "scan_objects", "remove_objects", "return_home",
+             "clear_paths")
 COMMANDS = REV_CHECKED + UNCHECKED
 DIRECTIONS = ("up", "down", "left", "right", "toward_me", "away")
 MAX_MOVE_CM = 15.0
@@ -48,6 +59,10 @@ FORWARDED = ("state", "point_select", "back_to_edit", "paths_saved", "new_target
              "execution_end", "cancel", "regenerated", "edit_begin", "edit_end", "edit_cancel", "undo", "redo",
              "reset", "edit_mode", "auto_run_armed", "auto_run_cancelled", "calib", "hand_refused", "stations_ready",
              "objects", "plan", "plan_start")
+
+CHAT_KEEP = 200          # bubbles kept for a reloaded page (the open page keeps all it has received)
+CHAT_TEXT_MAX = 1000     # characters of one bubble (a long answer is shown whole)
+CHAT_REPEAT_S = 3.0      # the same bubble again within this time is a re-send, not a new utterance
 
 
 def _clean(text, limit: int) -> str:
@@ -118,6 +133,27 @@ class Dispatcher:
                 # camera objects (--objects): look at the desk again; the result arrives later in status["objects"]
                 ok, code = s.cmd_scan_objects()
                 return ok, code, s.objects_status() if hasattr(s, "objects_status") else ""
+            if cmd == "remove_objects":
+                # "A, B만 남기고 다 지워" (keep_ids) / "A 지워" (remove_ids) / "하얀 상자 지워" (remove_unknown): the
+                # current object list only; the next scan finds everything again
+                keep, remove, unk, scan = (req.get("keep_ids"), req.get("remove_ids"), req.get("remove_unknown"),
+                                           req.get("scan"))
+                ok_list = lambda v: v is None or (isinstance(v, list) and len(v) <= 64 and   # noqa: E731
+                                                  all(isinstance(i, str) for i in v))
+                if not (ok_list(keep) and ok_list(remove)) or keep == [] or \
+                        not isinstance(unk, (bool, type(None))) or not isinstance(scan, (int, type(None))) or \
+                        isinstance(scan, bool):
+                    return False, "BAD_OBJECTS", str({"keep_ids": keep, "remove_ids": remove})[:80]
+                before = [] if s.objects is None else list(s.objects.objects)
+                ok, code = s.cmd_remove_objects(keep=keep, remove=remove or None,
+                                                remove_unknown=bool(unk), scan=scan)
+                if not ok:
+                    return False, code, s.message
+                left = {id(o) for o in s.objects.objects}
+                gone = [o for o in before if id(o) not in left]
+                return True, "", dict(s.objects_status(),
+                                      removed_now=[{"id": o.oid, "label": o.label} for o in gone if o.source == "gemini"],
+                                      removed_unknown_now=sum(o.source == "depth" for o in gone))
             if cmd == "object_route":
                 ids = req.get("object_ids")
                 if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids) or len(ids) > 4:
@@ -163,10 +199,14 @@ class Dispatcher:
                 ok, code = s.cmd_vision_target(d)
                 return ok, code, {"target": None if s.target is None else s.target.summary()} if ok else s.message
             if cmd == "return_home":
-                if s.state not in ("HOLD", "DONE", "ABORTED"):
-                    s._emit(f"H ignored in {s.state}", "refused")
-                    return False, "NOT_ALLOWED", s.state
-                return s.cmd_return(d), "NO_PATH", ""
+                # any state: a run is stopped first, the HOME path is validated and runs by itself if it passes
+                # detail when accepted: "" (validating), AT_HOME, STOPPING (the real arm first), ALREADY_GOING_HOME
+                ok, code = s.cmd_go_home(d, rid or "voice")
+                return ok, code, code if ok else s.message
+            if cmd == "clear_paths":
+                # detail when accepted: "" (cleared), NOTHING, STOPPING (the real arm first, then cleared)
+                ok, code = s.cmd_clear_paths(d, rid or "voice")
+                return ok, code, code if ok else s.message
             if cmd == "use_current_path":
                 # auto_run false ("수정 완료"): validate only - the user is asked before it moves (approve = again
                 # with auto_run true). auto_run true: run as soon as this exact path passes.
@@ -286,8 +326,13 @@ class VoiceGateway:
         self.inbox: queue.Queue = queue.Queue()
         self.dispatcher = Dispatcher()
         self.client_line = ""             # what the voice process wants shown on side_cam
-        self.chat: deque = deque(maxlen=20)   # (t_monotonic, role, text) for the conversation bubbles
+        # (t_monotonic, role, text) for the conversation bubbles: every utterance of the run (2026-11-23 user: "AI의
+        # 모든 발화를 채팅방에"); the page keeps what it has received, this is what a reloaded page gets back
+        self.chat: deque = deque(maxlen=CHAT_KEEP)
+        self.chat_keys: dict = {}          # key -> t_monotonic (the bubble's id) of a bubble that is rewritten in place
+        self.chat_partial: set = set()     # ids of bubbles still being spoken
         self.connected = False
+        self.muted = False                 # the page's mute button: the voice process takes no voice input
         self._conn = None
         self._conn_id = 0
         self._out: queue.Queue | None = None
@@ -369,6 +414,20 @@ class VoiceGateway:
             self._out.put(json.dumps(msg, ensure_ascii=False, default=str).encode("utf-8"))
 
     # ------------------------------------------------------------------ main loop
+    def set_muted(self, on: bool) -> None:
+        """The page's mute button. Kept here, so a voice process that connects later is told at once."""
+        self.muted = bool(on)
+        if self.connected:
+            self._send({"v": PROTOCOL, "type": "mic_mute", "on": self.muted})
+
+    def user_text(self, text: str) -> bool:
+        """A line typed in the page's chat box -> the voice process (its next user turn). False: no voice process."""
+        text = _clean(text, CHAT_TEXT_MAX)
+        if not (self.connected and text):
+            return False
+        self._send({"v": PROTOCOL, "type": "user_text", "text": text})
+        return True
+
     def on_event(self, ev) -> None:
         if self.connected and ev.kind in FORWARDED:
             self._send(event_message(self._session, ev))
@@ -395,6 +454,7 @@ class VoiceGateway:
                 threading.Thread(target=self._writer, args=(a, self._out), daemon=True).start()
                 session._emit("voice process connected", "voice_link")
                 self._send({"v": PROTOCOL, "type": "hello", "status": session.status()})
+                self._send({"v": PROTOCOL, "type": "mic_mute", "on": self.muted})
             elif kind == "disconnect":
                 if a == self._conn_id:
                     self._drop(session, "voice link lost")
@@ -402,9 +462,14 @@ class VoiceGateway:
                 if msg.get("type") == "client_state":
                     self.client_line = _clean(msg.get("text", ""), 80)
                 elif msg.get("type") == "chat" and msg.get("role") in ("user", "kuong"):
-                    text = _clean(msg.get("text", ""), 200)
-                    if text and not (self.chat and self.chat[-1][1:] == (msg["role"], text)):   # no duplicates
-                        self.chat.append((time.monotonic(), msg["role"], text))
+                    text, now = _clean(msg.get("text", ""), CHAT_TEXT_MAX), time.monotonic()
+                    key = msg.get("key")
+                    if text and isinstance(key, str) and key:
+                        self._chat_keyed(key, msg["role"], text, bool(msg.get("partial")), now)
+                    # the same words again are a new utterance; only an immediate repeat (a re-send) is dropped
+                    elif text and not (self.chat and self.chat[-1][1:] == (msg["role"], text)
+                                       and now - self.chat[-1][0] < CHAT_REPEAT_S):
+                        self.chat.append((now, msg["role"], text))
                 elif msg.get("type") == "command":
                     t0 = time.time()
                     res = self.dispatcher.handle(session, d, msg)
@@ -413,6 +478,25 @@ class VoiceGateway:
                                "command": res["command"], "request_id": res["request_id"],
                                "accepted": res["accepted"], "reason": res["reason_code"],
                                "state": res["state"], "rev": res["rev"], "duplicate": res["duplicate"]})
+
+    def _chat_keyed(self, key: str, role: str, text: str, partial: bool, now: float) -> None:
+        """A bubble rewritten in place (the user's words while they speak): the first message makes it, later ones
+        with the same key change its text; it keeps its place and id."""
+        t = self.chat_keys.get(key)
+        i = next((j for j, b in enumerate(self.chat) if b[0] == t), None) if t is not None else None
+        if i is None:                                      # new (or scrolled out of the kept bubbles)
+            t = now
+            self.chat.append((t, role, text))
+            self.chat_keys[key] = t
+            known = {b[0] for b in self.chat}
+            self.chat_keys = {k: v for k, v in self.chat_keys.items() if v in known}
+        else:
+            self.chat[i] = (t, role, text)
+        if partial:
+            self.chat_partial.add(t)
+        else:
+            self.chat_partial.discard(t)
+        self.chat_partial &= {b[0] for b in self.chat}
 
     @staticmethod
     def _refuse(conn, why: str) -> None:

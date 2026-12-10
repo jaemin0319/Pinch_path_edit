@@ -17,8 +17,10 @@ mouse ray (real side_cam pose/fovy), release keeps the edit,
 right-click cancels the drag. Any edit clears validation/approval: S, V, Y are needed again.
 Keys pressed in the MuJoCo window are MuJoCo's own shortcuts (S shadow, V tendon, H hull, ...),
 NOT these commands. The MuJoCo window keeps its mouse camera controls (and Ctrl+drag perturbation).
-Without --target-r the first seeded target is generated at start (selection/validation/approval
-are still required).
+The simulator starts with nothing drawn: no target, no path (2026-12-07 user: "처음 시뮬켜졌을때 지금 어떤 위치를
+찍고 경로를 만들어두고있는데, 처음엔 아무것도 보이지 않게 해줘"). The first path comes from N, 쿠옹이 or a camera
+object; --target-r / --target-deg (a fixed target) or --start-target (the first seeded target, the old default) make
+one at start (selection/validation/approval are still required).
 
 Both windows draw the same Overlay built from the same MjData instant (see overlay.py);
 the sim time and frame number are printed in both.
@@ -48,6 +50,10 @@ import time
 from pathlib import Path
 
 os.environ.setdefault("MUJOCO_GL", "egl")   # offscreen Renderer on EGL, independent of the viewer's GLFW
+# one OpenBLAS thread (before numpy loads it): its threads spin on every small matrix product. With live objects
+# the default put the app at ~12 of 20 cores next to the arm program (2026-12-07: 600 ms CPU a frame for 55 ms of
+# work; with one thread 44 ms, and faster)
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import cv2  # noqa: E402
 import mujoco  # noqa: E402
@@ -71,8 +77,11 @@ BAR_H = 36                       # button bar at the bottom of the side_cam wind
 ENABLED = {"N": lambda st: st not in ("EXECUTING", "VALIDATING"), "E": lambda st: st in EDITABLE,
            "S": lambda st: st == "GENERATED",
            "V": lambda st: st in ("SELECTED", "FAILED"), "Y": lambda st: st == "PASSED",
-           "H": lambda st: st in ("HOLD", "DONE", "ABORTED"), "X": lambda st: True, "Q": lambda st: True,
+           "H": lambda st: True, "X": lambda st: True, "Q": lambda st: True,
            "U": lambda st: st in EDITABLE, "R": lambda st: st in EDITABLE, "O": lambda st: st in EDITABLE}
+
+
+AUTO_SCAN_AFTER_S = 5.0      # --objects: the first automatic scan, seconds after the start (depth settles)
 
 
 def button_at(x: int, y: int, w: int, h: int) -> str | None:
@@ -234,10 +243,13 @@ CALIB_LEVEL = {"verified": "ok", "checking": "warn", "not_visible": "warn", "no_
 
 
 def calib_text(state: str, monitor) -> str:
-    """One line about the real camera's calibration for the monitor badge and the voice status."""
+    """One line about the real camera's calibration for the monitor badge: the markers' x, y error only. A check to
+    look at, nothing is switched off by it (2026-12-07 user: "정합이 안맞는다고 손인식 못하고 그런건 없게해. 정합은 그냥
+    확인용으로 둬")."""
+    text = monitor.text() if monitor is not None else ""
     if state == "unverified":
-        return "정합 미검증 보정 (리허설용): 화면 겹침을 믿지 마세요 · 3D 핀치 꺼짐"
-    return monitor.text() if monitor is not None else ""
+        return (text + " · " if text else "") + "리허설용 보정"
+    return text
 
 
 def draw_badge(canvas, text, layout, msg: str, level: str) -> None:
@@ -280,6 +292,9 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--target-r", type=float)
     ap.add_argument("--target-deg", type=float)
+    ap.add_argument("--start-target", action="store_true",
+                    help="make the first seeded target and its path at start (the default before 2026-12-07); "
+                         "without it the simulator starts with no target and no path")
     ap.add_argument("--work-height", type=float, help="override target.work_height_m (failure demo)")
     ap.add_argument("--allow-unsafe-test-geometry", action="store_true",
                     help="let the path generator create TCP points below tcp_z_min (validation still blocks)")
@@ -366,9 +381,26 @@ def main(argv=None):
                          "scanned once the calibration is verified, again with key F or voice; voice 'A 찍고 B로 가줘' "
                          "plans a path over them around the others for the whole arm, pre-validated in the background "
                          "so '이대로 가자' runs it at once (needs --hand --depth --video --calib)")
-    ap.add_argument("--object-standoff", type=float, default=0.01, metavar="M",
-                    help="--objects: the gripper tip stops this far above a target's top (default 0.01 m)")
+    ap.add_argument("--object-standoff", type=float, default=0.02, metavar="M",
+                    help="--objects: the gripper tip stops this far above a target's top (default 0.02 m; 2026-12-07 "
+                         "user: \"물체 2cm위를 목표위치로\", was 0.01)")
     ap.add_argument("--gemini-model", default=None, help="--objects: Gemini model (default gemini_seg.DEFAULT_MODEL)")
+    ap.add_argument("--seg", choices=("yoloe", "gemini"), default="yoloe",
+                    help="--objects: who draws the masks. yoloe (default): a local model on this PC's GPU, every "
+                         "frame - the masks and 3-D shapes follow the objects live and a scan is instant; names come "
+                         "from --seg-vocab (live_objects.py, set up once with mujoco_sim/scripts/setup_seg.sh). "
+                         "gemini: the old one scan at a time over the network (off unless asked for, 2026-12-07)")
+    ap.add_argument("--seg-model", default=None, help="--seg yoloe: weights name (default live_objects.DEFAULT_MODEL)")
+    ap.add_argument("--seg-vocab", default=None, metavar="A,B,..",
+                    help="--seg yoloe: comma-separated object names to look for (default live_objects.DEFAULT_VOCAB)")
+    ap.add_argument("--seg-conf", type=float, default=0.25, help="--seg yoloe: detection confidence (default 0.25)")
+    ap.add_argument("--live-hz", type=float, default=10.0, help="--seg yoloe: live frames per second at most (10)")
+    ap.add_argument("--no-shapes", action="store_true",
+                    help="--seg yoloe: no fitted shapes (cylinder / box / ball), only the shape slices "
+                         "(object_shapes.py)")
+    ap.add_argument("--shape-period-s", type=float, default=0.25,
+                    help="--seg yoloe: a fitted shape is moved onto its object's depth points this often "
+                         "(default 0.25 s)")
     a = ap.parse_args(argv)
     if a.objects and not a.depth:
         ap.error("--objects needs --depth (and --hand, --video, --calib): objects are measured with the Astra depth")
@@ -492,8 +524,9 @@ def main(argv=None):
         pass                                             # the first path is HOME -> S once the markers are read
     elif a.target_r is not None:
         session.cmd_fixed_target(a.target_r, a.target_deg or 0.0, d)
-    else:
+    elif a.start_target:
         session.cmd_new_target(d, count_as_new=False)   # first seeded target at start: not a New press
+    # else: nothing at start (HOLD, no path): N, 쿠옹이 or a camera object makes the first one
 
     W, H = cfg["cameras"]["width_px"], cfg["cameras"]["height_px"]
     renderer = mujoco.Renderer(m, H, W)
@@ -579,12 +612,21 @@ def main(argv=None):
         source = SimFrameSource(m, renderer, a.camera)
     print(f"monitor: {cam_model.name} {cam_model.width}x{cam_model.height}, "
           f"frames from {'video ' + a.video if a.video else 'sim camera ' + a.camera}", flush=True)
+    calib_pts = []     # check marker 5 where it was at calibration time: a yellow dot on the real camera image
+    if a.video and a.calib:
+        from .pac_calib import is_pac_vision_file, markers_at_calibration
+        if is_pac_vision_file(a.calib):
+            calib_pts = markers_at_calibration(a.calib)
+            print("check marker at calibration (yellow dot): " + (", ".join(
+                f"{n} x={p[0]:.4f} y={p[1]:.4f} m" for n, p in calib_pts) or "not found in the calibration image"),
+                flush=True)
     marker_mon = None
     if calib_trust:
         # the file passing its checks is not enough: fixed markers (markers.yaml next to the calibration) must agree
         # on the live image before the overlay / 3-D pinch count as calibrated
         from .pac_calib import MarkerMonitor
-        marker_mon = MarkerMonitor(cam_model, Path(a.calib).resolve().parent / "markers.yaml")
+        marker_mon = MarkerMonitor(cam_model, Path(a.calib).resolve().parent / "markers.yaml",
+                                   at_calibration=calib_pts)      # marker 5 vs where it was at calibration time
         session.calib_state = "unverified" if calib_trust == "unverified" else marker_mon.state
         print(f"calibration: {calib_text(session.calib_state, marker_mon)}", flush=True)
     # demo stations: read the markers from the first camera frames (or base_m without a camera), then HOME -> S
@@ -696,8 +738,6 @@ def main(argv=None):
         vg_cfg = VisionGoalConfig()
 
         def vision_target():
-            if session.calib_state != "verified":
-                return None, "calib_unverified"
             depth_now, t_d = depth_src.latest()
             if depth_now is None or time.monotonic() - t_d > 0.5:
                 return None, "no_depth"
@@ -719,34 +759,80 @@ def main(argv=None):
 
     scanner = None
     auto_scan = [False]
+    live = seg_worker = None
+    live_seq, live_note, shape_note = 0, "", (0, "")
     if a.objects:
         if depth_src is None or hand_cam is None or getattr(cam_model, "conv", None) is None:
             ap.error("--objects needs the Astra colour camera as the monitor (--video --hand) with --depth and a "
                      "pac_vision --calib")
-        from .gemini_seg import DEFAULT_MODEL
         from .model import file_sha
-        from .real_objects import ObjectScanner, depth_camera
+        from .real_objects import ObjectScanner, area_top, depth_camera, desk_area
         from .scene_frames import capture
         from .scene_objects import KnownGeometry, PerceptionConfig
         depth_cam = depth_camera(cam_model.conv)
         known_geo = KnownGeometry(cfg, depth_cam)
-        object_pc = PerceptionConfig(standoff_m=float(a.object_standoff))
-        scanner = ObjectScanner(cam_model, cam_model.conv, depth_cam, object_pc, model=a.gemini_model or DEFAULT_MODEL,
-                                calibration_hash=file_sha(a.calib)[:16], log_dir=ROOT / "logs" / "object_scans")
-
-        def object_scan() -> bool:
-            fr, why = capture(hand_cam, depth_src)
-            if fr is None:
-                print(f"object scan: no colour + depth pair of one moment ({why})", flush=True)
-                return False
-            q_now = d.qpos[idx.qpos].copy()
-            known = known_geo.mask(q_now, fr.depth_mm, object_pc.known_depth_tol_m)
-            return scanner.start(fr.rgb, fr.depth_mm, q_now, known, fr.t_rgb)
-        session.object_scan = object_scan
+        area_file = Path(a.calib).resolve().parent / "desk_area.yaml"
+        desk_poly, desk_src = desk_area(area_file)
+        z_top = area_top(area_file)
+        object_pc = PerceptionConfig(standoff_m=float(a.object_standoff), desk_polygon=desk_poly, max_height_m=z_top)
+        print("objects: desk area " + (f"{np.round(desk_poly, 3).tolist()} (world x, y; {desk_src})" if desk_poly
+                                       else f"not limited ({desk_src})")
+              + (f", nothing above z {z_top} m" if z_top is not None else ""), flush=True)
         session.object_pc = object_pc
         auto_scan[0] = True
-        print(f"objects: on (Gemini {scanner.model}, standoff {object_pc.standoff_m * 100:.1f} cm above a target; "
-              "first scan once the calibration is verified, then key F / voice)", flush=True)
+        if a.seg == "yoloe":
+            # masks + 3-D shapes every frame from the local model; a scan takes the next live frame. No Gemini
+            # (2026-12-07 user: "재미나이로 네모 표시하는 기능은 다 꺼줘. yoloe로만")
+            from .live_objects import (DEFAULT_MODEL as SEG_MODEL, DEFAULT_PYTHON, DEFAULT_VOCAB, LivePerception,
+                                       LiveScanner, SegWorker)
+            vocab = tuple(v.strip() for v in a.seg_vocab.split(",") if v.strip()) if a.seg_vocab else DEFAULT_VOCAB
+            (ROOT / "logs").mkdir(exist_ok=True)
+            seg_worker = SegWorker(os.environ.get("PINCH_SEG_PYTHON") or DEFAULT_PYTHON,
+                                   model=a.seg_model or SEG_MODEL, vocab=vocab, conf=a.seg_conf,
+                                   log_path=ROOT / "logs" / "seg_worker.log")
+            shape_tracker = None
+            if not a.no_shapes:                      # a shape per object (fitted once), moved onto its depth points
+                from .object_shapes import ShapeTracker
+                shape_tracker = ShapeTracker(depth_cam.center_world, rgb_cam=cam_model, depth_cam=depth_cam,
+                                             track_period_s=a.shape_period_s)
+                session.shape_tracker = shape_tracker
+                print(f"objects: shapes on (cylinder / box / ball fitted once per new object, followed every "
+                      f"{a.shape_period_s} s)", flush=True)
+            live = LivePerception(seg_worker, cam_model, cam_model.conv, depth_cam, object_pc,
+                                  calibration_hash=file_sha(a.calib)[:16], z_offset_m=float(cam_model.conv.cam.z_offset_m),
+                                  min_period_s=1.0 / max(a.live_hz, 0.5), shapes=shape_tracker)
+            scanner = LiveScanner(live, log_dir=ROOT / "logs" / "object_scans")
+
+            def object_scan() -> bool:
+                if scanner.request():
+                    return True
+                print(f"object scan: live segmentation not running ({seg_worker.state}"
+                      f"{': ' + seg_worker.error if seg_worker.error else ''})", flush=True)
+                return False
+            print(f"objects: on (live {seg_worker.model}, {seg_worker.state}, worker log "
+                  f"{ROOT / 'logs' / 'seg_worker.log'}; names: {', '.join(vocab)}; standoff "
+                  f"{object_pc.standoff_m * 100:.1f} cm above a target)", flush=True)
+        else:                                            # --seg gemini, only when asked for
+            from .gemini_seg import DEFAULT_MODEL
+            scanner = ObjectScanner(cam_model, cam_model.conv, depth_cam, object_pc,
+                                    model=a.gemini_model or DEFAULT_MODEL, calibration_hash=file_sha(a.calib)[:16],
+                                    log_dir=ROOT / "logs" / "object_scans",
+                                    memory_not_before=Path(a.calib).stat().st_mtime)
+            print("objects: names when Gemini gives none - " + (f"{len(scanner.memory)} from {scanner.memory_src}"
+                                                                 if scanner.memory else "none yet"), flush=True)
+
+            def object_scan() -> bool:
+                fr, why = capture(hand_cam, depth_src)
+                if fr is None:
+                    print(f"object scan: no colour + depth pair of one moment ({why})", flush=True)
+                    return False
+                q_now = d.qpos[idx.qpos].copy()
+                known = known_geo.mask(q_now, fr.depth_mm, object_pc.known_depth_tol_m)
+                zone = known_geo.zone(q_now, object_pc.robot_zone_dilate_px)
+                return scanner.start(fr.rgb, fr.depth_mm, q_now, known, fr.t_rgb, robot_zone=zone)
+            print(f"objects: on (Gemini {scanner.model}, standoff {object_pc.standoff_m * 100:.1f} cm above a "
+                  "target; first scan once the calibration is verified, then key F / voice)", flush=True)
+        session.object_scan = object_scan
 
     def record_scene() -> None:
         """Key C with --record-scenes: the colour + depth pair of this moment (scene_frames.py), no new camera."""
@@ -816,6 +902,16 @@ def main(argv=None):
         # the user can still rotate the 3-D view with the mouse
         from .canvas import user_view
         look, dist, az, el = user_view(a.user_side, float(cfg["target"].get("front_y", 1.0)))
+        if a.calib:
+            # a calibrated camera: start from where it stands, so the robot looks as on the camera image (2026-12-07
+            # user: "무조코 화면 기본 보여지는 위치가 화면의 로봇 형상과 비슷하게"); the view stays there (no
+            # following the path), a drag still turns it
+            from .sim_view import camera_view
+            look, dist, az, el, m.vis.global_.fovy = camera_view(cam_model)
+            if sim_view is not None:
+                sim_view.follow_path = False
+            print(f"3-D view: from the camera (distance {dist:.2f} m, azimuth {az:.0f}, elevation {el:.0f} deg)",
+                  flush=True)
         viewer.cam.lookat[:] = look
         viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = dist, az, el
         wall0, sim0 = time.perf_counter(), d.time
@@ -832,16 +928,51 @@ def main(argv=None):
                 wall0, sim0 = time.perf_counter(), d.time
                 lag_resets += 1
             session.watch(d)
+            if live is not None:                     # live objects: hand the next pair over, show the newest result
+                # held while the path is edited ("경로수정과정에서는 세그멘테이션 인식 잠시 홀드해줄래? 손이 자꾸 걸려서
+                # 방해된다"): no new frames, the last one stays drawn; a scan asked for meanwhile still gets a fresh one
+                hold = bool(session.edit_mode)
+                if hold != live.hold:
+                    live.hold = session.live_hold = hold
+                    print(f"live objects: {'held while the path is edited' if hold else 'running again'}", flush=True)
+                if live.wants_frame(now, scan_waiting=scanner is not None and scanner.busy):
+                    fr, _why = capture(hand_cam, depth_src)
+                    if fr is not None:
+                        q_now = d.qpos[idx.qpos].copy()
+                        live.submit(fr.rgb, fr.depth_mm, q_now,
+                                    known_geo.mask(q_now, fr.depth_mm, object_pc.known_depth_tol_m),
+                                    known_geo.zone(q_now, object_pc.robot_zone_dilate_px), fr.t_rgb)
+                lf = live.latest()
+                if lf is not None and lf.seq != live_seq:
+                    live_seq = lf.seq
+                    session.live_objects = lf
+                st = live.shapes
+                if st is not None and (st.made, st.error) != shape_note:
+                    if st.made != shape_note[0]:
+                        print(f"object shapes: {st.last}", flush=True)
+                    if st.error and st.error != shape_note[1]:
+                        print(f"object shapes: {st.error}", flush=True)
+                    shape_note = (st.made, st.error)
+                note = seg_worker.state if not seg_worker.ready else ("error: " + live.error if live.error else "")
+                if note != live_note:
+                    live_note = note
+                    print(f"live objects: {note or 'running'}"
+                          + (f" ({seg_worker.info.get('device', '')}, loaded in {seg_worker.info.get('load_s')} s)"
+                             if seg_worker.ready and not note else ""), flush=True)
             if scanner is not None:                  # camera objects: a finished scan, the first automatic scan
                 res = scanner.poll()
                 if res is not None:
                     session.set_objects(res.snapshot, res.error)
                     objs = res.summary.get("objects", [])
-                    print(f"object scan: {len(objs)} object(s), Gemini {res.seg.latency_s:.1f} s"
+                    print(f"object scan: {len(objs)} object(s), {res.seg.model} {res.seg.latency_s:.2f} s"
+                          + (f" ({live.rate_hz():.1f} live frames/s)" if live is not None else "")
                           + (f", error {res.error}" if res.error else "") + (f" -> {res.folder}" if res.folder else ""),
                           flush=True)
-                if auto_scan[0] and session.calib_state == "verified" and depth_src.latest()[0] is not None \
-                        and hand_cam.latest()[4] is not None:
+                # the first scan waits AUTO_SCAN_AFTER_S after the start: at 0.55 s the Astra gave a depth frame with
+                # no depth on the whole desk in front of the robot (2026-11-23 18:16; the same view was whole later)
+                if auto_scan[0] and depth_src.latest()[0] is not None \
+                        and hand_cam.latest()[4] is not None and now - app_start >= AUTO_SCAN_AFTER_S \
+                        and (seg_worker is None or seg_worker.state != "starting"):   # live: wait for the worker
                     auto_scan[0] = False
                     with session.acting("sim"):
                         session.cmd_scan_objects()
@@ -888,9 +1019,10 @@ def main(argv=None):
                               calib=marker_mon.state)
             img = draw_overlay_2d(raw, cam_model, ov, line_px=5 if web is not None else 3, minimal=bool(a.video))
             if a.canvas or (a.video and a.calib):
-                from .canvas import draw_ab, draw_axes
+                from .canvas import draw_ab, draw_axes, draw_calib_points
                 if a.video:
                     draw_axes(img, cam_model)
+                    draw_calib_points(img, cam_model, calib_pts)
                 draw_ab(img, cam_model, ab_start, session.target.floor_point_m
                         if session.target is not None and not session.stations else None)
                 if session.stations:
@@ -922,6 +1054,8 @@ def main(argv=None):
                 web.push_frame(img)
                 web.push_state(ui_state(
                     session, alerts=alerts, chat=list(gateway.chat) if gateway else [], hint=hint,
+                    chat_partial=set(gateway.chat_partial) if gateway else frozenset(),
+                    muted=bool(gateway is not None and gateway.muted),
                     voice_connected=bool(gateway is not None and gateway.connected), calib=calib,
                     arm_badge=arm.badge() if arm is not None else "", tcp=ov.tcp, frame_wh=(layout.img_w, layout.img_h),
                     enabled={k: bool(ENABLED[k](session.state)) for k, _ in BUTTONS}))
@@ -948,6 +1082,17 @@ def main(argv=None):
                             mouse[-1] = pt                # coalesce: only the latest position matters
                         else:
                             mouse.append(pt)
+                    elif ev["type"] == "mute":       # the chat panel's mute button: no voice input while on
+                        if gateway is not None:
+                            gateway.set_muted(ev["on"])
+                            print(f"voice input {'muted' if ev['on'] else 'on'} (page button)", flush=True)
+                        else:
+                            alerts.toast("쿠옹이 없이 켜져 있어요", "--voice-gateway로 켜야 음성 입력을 쓸 수 있어요.")
+                    elif ev["type"] == "chat":       # the page's chat box -> 쿠옹이, as its next user turn (2026-12-07
+                        # user: "시뮬상에서 채팅을 쳐도 대화 가능하게"); the bubble comes back from the voice process
+                        if gateway is None or not gateway.user_text(ev["text"]):
+                            alerts.toast("쿠옹이가 연결되어 있지 않아요",
+                                         "터미널에서 쿠옹이(python -m voice --sim)를 켜면 채팅으로도 대화할 수 있어요.")
                     else:
                         actions.append(ev)
             keys += clicks
@@ -1045,6 +1190,8 @@ def main(argv=None):
         arm.close()
     if hand_cam is not None:
         hand_cam.close()
+    if live is not None:
+        live.close()
     if depth_src is not None:
         depth_src.close()
     session.close()

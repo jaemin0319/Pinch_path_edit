@@ -90,6 +90,50 @@ def _dot(img, cam, p, radius: int, bgr, outline=(0, 0, 0)) -> tuple | None:
     return tuple(uv[0])
 
 
+def _draw_meshes(img, cam: CameraModel, items: list, alpha: float = 0.85) -> None:
+    """Live meshes on the image: the faces turned to the camera, far ones first (painter's order), each in its
+    texture colour, lit from the camera; blended over the image."""
+    layer = img.copy()
+    drawn = np.zeros(img.shape[:2], np.uint8)
+    for lv in items:
+        V, F, rgb, C = lv.mesh
+        uv, front = cam.project(V)
+        if not front.all():
+            continue
+        a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+        n = np.cross(b - a, c - a)
+        n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+        mid = (a + b + c) / 3
+        view = mid - np.asarray(C, float)
+        dist = np.linalg.norm(view, axis=1)
+        facing = np.einsum("ij,ij->i", n, view) < 0
+        light = 0.45 + 0.55 * np.abs(np.einsum("ij,ij->i", n, view)) / np.maximum(dist, 1e-9)
+        pix = np.round(uv * _S).astype(np.int32)
+        for k in np.flatnonzero(facing)[np.argsort(-dist[facing])]:
+            col = tuple(int(min(255, v * light[k])) for v in rgb[k][::-1])      # RGB -> BGR
+            tri = pix[F[k]]
+            cv2.fillConvexPoly(layer, tri, col, cv2.LINE_AA, SHIFT)
+            cv2.fillConvexPoly(drawn, tri, 255, cv2.LINE_8, SHIFT)
+    m = drawn > 0
+    img[m] = (alpha * layer[m] + (1 - alpha) * img[m]).astype(np.uint8)
+
+
+def _draw_shape(img, cam: CameraModel, shape: list, bgr) -> None:
+    """Shape slices (scene_objects.shape_slices) on the image: each slice's silhouette (the hull of its bottom and
+    top outlines, projected) and its top ring; the part depth does not see is drawn thin and darker."""
+    for z0, z1, outline, seen in shape:
+        o = np.asarray(outline, float)
+        ring = np.vstack([np.column_stack([o, np.full(len(o), z0)]), np.column_stack([o, np.full(len(o), z1)])])
+        uv, front = cam.project(ring)
+        if not front.all():
+            continue
+        col = bgr if seen else tuple(int(v * 0.6) for v in bgr)
+        sil = cv2.convexHull(np.round(uv * _S).astype(np.int32))
+        cv2.polylines(img, [sil], True, col, 2 if seen else 1, cv2.LINE_AA, SHIFT)
+        top = np.round(uv[len(o):] * _S).astype(np.int32)
+        cv2.polylines(img, [top], True, col, 1, cv2.LINE_AA, SHIFT)
+
+
 def draw_overlay_2d(img: np.ndarray, cam: CameraModel, ov: Overlay, line_px: int = 3,
                     minimal: bool = False) -> np.ndarray:
     """Draw the overlay in place on a BGR frame of size cam.width x cam.height.
@@ -117,6 +161,43 @@ def draw_overlay_2d(img: np.ndarray, cam: CameraModel, ov: Overlay, line_px: int
             org = (int(top[0]) - 30, int(top[1]) - 8)
             cv2.putText(img, label[:22], org, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3, cv2.LINE_AA)
             cv2.putText(img, label[:22], org, cv2.FONT_HERSHEY_SIMPLEX, 0.45, col, 1, cv2.LINE_AA)
+    if ov.live:                                   # live objects: masks see-through, then the mesh or the shape
+        fill = img.copy()
+        for lv in ov.live:
+            if lv.contours:
+                cv2.drawContours(fill, lv.contours, -1, lv.bgr, -1, cv2.LINE_AA)
+        cv2.addWeighted(fill, 0.35, img, 0.65, 0, dst=img)
+        meshes = [lv for lv in ov.live if lv.mesh is not None]
+        if meshes:
+            _draw_meshes(img, cam, meshes)
+        for lv in ov.live:
+            lo, hi = np.asarray(lv.lo, float), np.asarray(lv.hi, float)
+            if lv.mesh is not None:
+                pass
+            elif lv.shape:
+                _draw_shape(img, cam, lv.shape, lv.bgr)
+            else:                                 # depth could not measure it: its column, as a wire box
+                corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1])
+                                    for z in (lo[2], hi[2])])
+                uv, front = cam.project(corners)
+                if not front.all():
+                    continue
+                for i in range(8):
+                    for j in range(i + 1, 8):
+                        if bin(i ^ j).count("1") == 1:
+                            cv2.line(img, _pt(uv[i]), _pt(uv[j]), lv.bgr, 1, cv2.LINE_AA, SHIFT)
+            if lv.label:
+                if lv.mesh is not None:
+                    V = lv.mesh[0]
+                    top3 = np.r_[V[:, :2].mean(axis=0), V[:, 2].max()]
+                elif lv.shape:
+                    top3 = np.r_[lv.shape[-1][2].mean(axis=0), lv.shape[-1][1]]
+                else:
+                    top3 = np.r_[(lo[:2] + hi[:2]) / 2, hi[2]]
+                top = cam.project(top3[None])[0][0]
+                org = (int(top[0]) - 30, int(top[1]) - 8)
+                cv2.putText(img, lv.label[:22], org, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3, cv2.LINE_AA)
+                cv2.putText(img, lv.label[:22], org, cv2.FONT_HERSHEY_SIMPLEX, 0.45, lv.bgr, 1, cv2.LINE_AA)
     for k, g in enumerate(ov.route_goals):        # where the gripper tip stops above each object of the route
         c = _dot(img, cam, g, 6, (255, 255, 0))
         if c is not None:

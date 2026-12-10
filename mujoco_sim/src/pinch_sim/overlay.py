@@ -5,6 +5,7 @@ added to both scenes, so marker, path and TCP use the same world coordinates.
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
 import mujoco
@@ -46,6 +47,31 @@ class Overlay:
     objects: list = field(default_factory=list)    # camera objects: [(lo xyz, hi xyz, label, kind)] kind target /
                                                    #   object / flat / failed / unknown
     route_goals: list = field(default_factory=list)   # goals of an object route, in order (world m)
+    live: list = field(default_factory=list)       # live objects (--seg yoloe): [LiveDraw]
+
+
+@dataclass
+class LiveDraw:
+    """One live object to draw: its mask outline (colour image), box, name, track colour, shape slices and, once
+    fitted, its shape (object_shapes): as a mesh for the camera image (world vertices, faces, face colours, with the
+    camera centre for back faces) and as one MuJoCo geom for the 3-D view."""
+    contours: list | None
+    lo: np.ndarray
+    hi: np.ndarray
+    label: str
+    bgr: tuple
+    shape: list
+    mesh: tuple | None = None            # (V (N, 3), F (M, 3), face rgb (M, 3) uint8, camera centre (3,))
+    prim: tuple | None = None            # (geom "cylinder" / "box" / "sphere", size, pos, 3x3 rotation, rgba)
+
+
+HELD_BGR = (150, 150, 150)             # the name of a held shape (its object hidden now)
+PRIM_GEOM = {"cylinder": mujoco.mjtGeom.mjGEOM_CYLINDER, "box": mujoco.mjtGeom.mjGEOM_BOX,
+             "sphere": mujoco.mjtGeom.mjGEOM_SPHERE}
+LIVE_STALE_S = 1.0                     # a live frame older than this is not drawn (the worker stopped)
+LIVE_HIDES_SCAN_STATES = ("HOLD", "DONE", "ABORTED")   # the frozen scan's boxes are drawn only while an object
+#                                                        route planned over them is on (2026-12-07: the start-up
+#                                                        target path kept them on screen as "old yellow boxes")
 
 
 def build_overlay(session, d: mujoco.MjData) -> Overlay:
@@ -65,6 +91,37 @@ def build_overlay(session, d: mujoco.MjData) -> Overlay:
         ov.stations = [(s.floor_m, s.tcp_goal_m, RGBA.get(n, (0.7, 0.7, 0.7, 1))) for n, s in session.stations.items()
                        if s.floor_m is not None]
     snap = getattr(session, "objects", None)
+    lf = getattr(session, "live_objects", None)
+    live_fresh = lf is not None and (getattr(session, "live_hold", False)       # held while editing: the last frame
+                                     or time.monotonic() - lf.t_done < LIVE_STALE_S)
+    shapes = getattr(session, "shape_tracker", None)
+
+    def fitted(sh):
+        kind, size, pos, R = sh.geom()
+        return (sh.V, sh.F, sh.face_rgb, shapes.C), (kind, size, pos, R, (*(np.asarray(sh.rgb) / 255.0), 0.9))
+    if live_fresh:
+        near_live = {b[0] for b in lf.snapshot.boxes()}
+        for o in lf.snapshot.objects:
+            if o.oid not in near_live:
+                continue
+            it = lf.item(o.oid) if o.source == "gemini" else None
+            if it is None:
+                # a depth blob nobody named (the person's arm at the desk edge, a hand): not drawn live. A scan
+                # still keeps it as an obstacle for planning (2026-12-07 user, on the grey layers: "이거 다 안보이게")
+                continue
+            tm = shapes.get(it.track) if shapes is not None else None
+            ov.live.append(LiveDraw(it.contours, o.box_lo, o.box_hi, o.label, it.colour_bgr, o.shape,
+                                    *(fitted(tm.shape) if tm is not None else (None, None))))
+        if shapes is not None:               # hidden now: drawn where they were last seen whole, the name in grey
+            shown = {it.track for it in lf.items if it.track is not None}
+            for tm in shapes.hidden(shown):
+                V = tm.shape.V
+                ov.live.append(LiveDraw(None, V.min(axis=0), V.max(axis=0), tm.label, HELD_BGR, [],
+                                        *fitted(tm.shape)))
+    on_route = getattr(session, "target_label", "") == "objects" and getattr(session, "route", None) \
+        and session.state not in LIVE_HIDES_SCAN_STATES
+    if snap is not None and live_fresh and not on_route:
+        snap = None          # no path over the scanned objects (the start-up target path is not one): live only
     if snap is not None:
         route = getattr(session, "route", None) or {}
         targets = set(route.get("ids", []))
@@ -185,6 +242,26 @@ def _segment(scn, a, b, width, rgba, gtype=mujoco.mjtGeom.mjGEOM_CAPSULE):
         mujoco.mjv_connector(g, gtype, width, np.asarray(a, float), np.asarray(b, float))
 
 
+def _slice_geom(scn, z0: float, z1: float, outline: np.ndarray, rgba) -> None:
+    """One shape slice as a MuJoCo decor geom: a box along its smallest enclosing rectangle when the outline fills
+    that rectangle (a box, a laptop), else a cylinder of the outline's area (a bottle, a cup, a ball's band)."""
+    import cv2
+    pts = np.asarray(outline, np.float32)
+    if len(pts) < 3 or z1 <= z0:
+        return
+    (cx, cy), (w, h), ang = cv2.minAreaRect(pts)
+    area = float(cv2.contourArea(pts))
+    hz, zc = (z1 - z0) / 2, (z0 + z1) / 2
+    if w * h > 0 and area / (w * h) > 0.88:
+        c, s = np.cos(np.radians(ang)), np.sin(np.radians(ang))
+        mat = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        _geom(scn, mujoco.mjtGeom.mjGEOM_BOX, [w / 2, h / 2, hz], [cx, cy, zc], rgba, mat)
+    else:
+        m = cv2.moments(pts)
+        mx, my = (m["m10"] / m["m00"], m["m01"] / m["m00"]) if m["m00"] > 0 else (cx, cy)
+        _geom(scn, mujoco.mjtGeom.mjGEOM_CYLINDER, [np.sqrt(area / np.pi), hz, 0.0], [mx, my, zc], rgba)
+
+
 OBJECT_RGBA = {"target": (1.0, 0.55, 0.0, 0.35), "object": (1.0, 0.85, 0.1, 0.22), "flat": (0.6, 0.8, 1.0, 0.2),
                "failed": (1.0, 0.2, 0.2, 0.25), "unknown": (0.7, 0.7, 0.7, 0.2)}
 
@@ -193,6 +270,19 @@ def add_overlay(scn: mujoco.MjvScene, ov: Overlay, max_segments: int = 120) -> N
     for lo, hi, _label, kind in ov.objects:       # camera objects: their conservative boxes
         _geom(scn, mujoco.mjtGeom.mjGEOM_BOX, (np.asarray(hi) - lo) / 2, (np.asarray(hi) + lo) / 2,
               OBJECT_RGBA.get(kind, OBJECT_RGBA["unknown"]))
+    for lv in ov.live:                            # live objects: a fitted shape as one geom in its colour, else
+        if lv.prim is not None:                       # the shape slices in the track colour
+            kind, size, pos, R, rgba = lv.prim
+            _geom(scn, PRIM_GEOM[kind], size, pos, rgba, R)
+            continue
+        if lv.mesh is not None:
+            continue                                  # (meshes are drawn last: they take many geoms)
+        rgb = (lv.bgr[2] / 255, lv.bgr[1] / 255, lv.bgr[0] / 255)
+        if not lv.shape:                              # no shape (depth could not measure it): its column
+            _geom(scn, mujoco.mjtGeom.mjGEOM_BOX, (np.asarray(lv.hi) - lv.lo) / 2, (np.asarray(lv.hi) + lv.lo) / 2,
+                  (*rgb, 0.2))
+        for z0, z1, outline, seen in lv.shape:
+            _slice_geom(scn, z0, z1, outline, (*rgb, 0.35 if seen else 0.15))
     for g in ov.route_goals:
         _geom(scn, mujoco.mjtGeom.mjGEOM_SPHERE, [0.008, 0, 0], g, (0.1, 0.9, 0.9, 1))
     for floor, goal, rgba in ov.stations:       # demo stations: a disc on the marker and its target point above it
@@ -239,6 +329,26 @@ def add_overlay(scn: mujoco.MjvScene, ov: Overlay, max_segments: int = 120) -> N
         _geom(scn, mujoco.mjtGeom.mjGEOM_SPHERE, [0.012, 0, 0], p, (1.0, 0.0, 0.0, 0.8))
     if ov.tcp is not None:
         _geom(scn, mujoco.mjtGeom.mjGEOM_SPHERE, [0.008, 0, 0], ov.tcp, (1.0, 0.5, 0.0, 1))
+    for lv in ov.live:                            # live meshes: one triangle geom per face, its texture colour
+        if lv.mesh is not None and lv.prim is None:
+            _mesh_geoms(scn, *lv.mesh[:3])
+
+
+def _mesh_geoms(scn, V: np.ndarray, F: np.ndarray, rgb: np.ndarray, alpha: float = 0.95) -> None:
+    """A triangle geom draws pos, pos + mat[:, 0] * size[0], pos + mat[:, 1] * size[1] (checked 2026-12-07 on
+    MuJoCo 3.15: a non-orthogonal mat is taken as it is), so the two edges go into mat's columns."""
+    if len(F) == 0:
+        return
+    a, b, c = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+    e1, e2 = b - a, c - a
+    n = np.cross(e1, e2)
+    n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-12)
+    for k in range(len(F)):
+        if scn.ngeom >= scn.maxgeom:
+            return
+        mat = np.column_stack([e1[k], e2[k], n[k]])
+        _geom(scn, mujoco.mjtGeom.mjGEOM_TRIANGLE, [1.0, 1.0, 0.0], a[k],
+              (rgb[k, 0] / 255, rgb[k, 1] / 255, rgb[k, 2] / 255, alpha), mat)
 
 
 def project(m: mujoco.MjModel, d: mujoco.MjData, cam: str, points, width: int, height: int) -> np.ndarray:

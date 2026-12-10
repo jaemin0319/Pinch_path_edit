@@ -69,7 +69,8 @@ def user_view(side: str, front_y: float = 1.0) -> tuple[np.ndarray, float, float
     """MuJoCo free-camera (lookat, distance, azimuth, elevation) from where the user stands."""
     away = user_axes(side)["away"]
     lookat = np.array([0.0, 0.18 * front_y, 0.12])                # middle of the work area, in front of the robot
-    return lookat, 1.15, float(np.degrees(np.arctan2(away[1], away[0]))), -25.0
+    # 0.85 m (was 1.15; 2026-12-07 user: "무조코 화면 … 조금더 가까이서 보이게 확대해줘"): the whole arm still fits
+    return lookat, 0.85, float(np.degrees(np.arctan2(away[1], away[0]))), -25.0
 
 
 def cal_to_world(p) -> np.ndarray:
@@ -166,6 +167,23 @@ def draw_axes(img, cam: CameraModel) -> np.ndarray:
         cv2.circle(img, tuple(int(round(v)) for v in uv[0]), 4, (30, 30, 30), -1, cv2.LINE_AA)
         _label(img, "O", uv[0], (30, 30, 30), dx=-18, dy=16)
     return img
+
+
+CALIB_POINT_COLOR = (0, 255, 255)        # BGR yellow
+
+
+def draw_calib_points(img, cam: CameraModel, points: list[tuple[str, np.ndarray]]) -> None:
+    """Yellow dots (black rim) with their labels at [(label, p_cal)] (pac_calib.markers_at_calibration)."""
+    for label, p in points:
+        uv, front = cam.project(cal_to_world(p))
+        if not front[0]:
+            continue
+        c = tuple(int(round(v)) for v in uv[0])
+        cv2.circle(img, c, 6, (0, 0, 0), -1, cv2.LINE_AA)
+        cv2.circle(img, c, 4, CALIB_POINT_COLOR, -1, cv2.LINE_AA)
+        org = (c[0] + 7, c[1] - 6)
+        cv2.putText(img, label, org, cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(img, label, org, cv2.FONT_HERSHEY_SIMPLEX, 0.45, CALIB_POINT_COLOR, 1, cv2.LINE_AA)
 
 
 def draw_ab(img, cam: CameraModel, a_world, b_world) -> None:

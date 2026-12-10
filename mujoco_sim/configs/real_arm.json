@@ -16,7 +16,8 @@
     "start_pos_tol_m": 0.003
   },
   "timing": {
-    "max_duration_s": 30.0
+    "_max_duration_note": "2026-11-23 user: no 30 s limit (was 30.0); the arm program's pinch.max_duration_s is 600 too",
+    "max_duration_s": 600.0
   },
   "desk": {
     "top_y_m": [-0.5, 0.2]

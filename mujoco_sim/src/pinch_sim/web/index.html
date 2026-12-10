@@ -49,7 +49,7 @@
   <div class="chat-name"><b>Chat KHU</b><span>AI 로봇 어시스턴트</span></div>
   <div id="chat-intro" class="chat-intro">
     <p class="intro-title">쿠옹이에게<br>말을 걸어보세요</p>
-    <p class="intro-sub">음성으로 로봇팔의 움직임을<br>자유롭게 제어할 수 있어요.</p>
+    <p class="intro-sub">말로 하거나 아래에 입력해서<br>로봇팔의 움직임을 제어할 수 있어요.</p>
     <span id="intro-status" class="intro-status">쿠옹이 연결 대기</span>
   </div>
   <div id="chat-list" class="chat-list"></div>
@@ -59,6 +59,15 @@
   </form>
 </section>
 <button id="chat-close" class="circle-btn chat-close" title="쿠챗 닫기"><img src="/static/assets/button-back.svg" alt=""></button>
+<!-- mute (2026-12-07 user: "음소거 버튼 … 채팅창 오른쪽 아래 … 채팅창 접어지면 같이 붙어서 이동"): on the chat panel's
+     right edge at the input row; folded, on the rail's edge. Muted = 쿠옹이 takes no voice input (typing still works) -->
+<button id="mic-mute" class="mic-mute" title="음소거: 음성 입력 끄기">
+  <svg viewBox="0 0 24 24" fill="none" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 2.5a3.2 3.2 0 0 0-3.2 3.2v6.1a3.2 3.2 0 0 0 6.4 0V5.7A3.2 3.2 0 0 0 12 2.5z"/>
+    <path d="M5.5 10.3v1.5a6.5 6.5 0 0 0 13 0v-1.5M12 18.3v3.2"/>
+    <path class="slash" d="M4 3.5l16 17"/>
+  </svg>
+</button>
 
 <!-- 4-step menu (Menu) + its chip, height graph button, brand -->
 <div id="menu" class="menu">

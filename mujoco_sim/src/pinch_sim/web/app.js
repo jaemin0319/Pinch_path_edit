@@ -148,12 +148,31 @@ document.querySelectorAll('[data-nav]').forEach((b) => b.addEventListener('click
 $('rail-open').addEventListener('click', () => setSidebar(true));
 $('side-close').addEventListener('click', () => setSidebar(false));
 $('chat-close').addEventListener('click', () => setChat(false));
-$('chat-form').addEventListener('submit', (e) => {
+$('chat-form').addEventListener('submit', (e) => {   // typed or spoken, both go to 쿠옹이 (2026-12-07)
   e.preventDefault();
-  $('chat-text').value = '';
-  $('chat-text').blur();
-  toastLocal('글자 입력은 준비 중이에요', '말로 해 주세요.', false);
+  const text = $('chat-text').value.trim();
+  if (!text) return;
+  if (S && !S.voice) {                  // keep the words: nobody to send them to yet
+    toastLocal('쿠옹이가 연결되어 있지 않아요', '터미널에서 쿠옹이를 켜면 채팅으로도 대화할 수 있어요.', true);
+    return;
+  }
+  send({ type: 'chat', text: text.slice(0, 500) });
+  $('chat-text').value = '';            // the bubble comes back from 쿠옹이 (the same one as when you speak)
 });
+let mutedLocal = null;               // {on, t}: the button's state until the app confirms it (or 1.5 s pass)
+const mutedNow = () => (mutedLocal !== null ? mutedLocal.on : !!(S && S.muted));
+$('mic-mute').addEventListener('click', () => {
+  const on = !mutedNow();
+  mutedLocal = { on, t: Date.now() };
+  renderMute();
+  send({ type: 'mute', on });
+});
+function renderMute() {
+  if (mutedLocal !== null && ((S && !!S.muted === mutedLocal.on) || Date.now() - mutedLocal.t > 1500)) mutedLocal = null;
+  const on = mutedNow();
+  $('mic-mute').classList.toggle('on', on);
+  $('mic-mute').title = on ? '음소거 중: 눌러서 음성 입력 켜기 (글 입력은 그대로)' : '음소거: 음성 입력 끄기';
+}
 $('graph-btn').addEventListener('click', () => { graphOpen = !graphOpen; renderGraph(); });
 document.querySelectorAll('.step').forEach((b) => b.addEventListener('click', () => {
   if (b.classList.contains('can')) act('step', { index: Number(b.dataset.step) });
@@ -165,6 +184,7 @@ function render() {
   renderMenu();
   renderBadges();
   renderChat();
+  renderMute();
   renderSuggest();
   renderGraph();
   renderActions();
@@ -202,6 +222,7 @@ function renderBadges() {
   if (S.calib) h += chipHTML(S.calib.text, S.calib.level === 'ok' ? 'check.svg' : 'warning-triangle.svg', S.calib.level !== 'ok');
   h += chipHTML(S.voice ? '쿠옹이 연결됨' : '쿠옹이 연결 대기', S.voice ? 'check.svg' : null, false);
   if (S.arm) h += chipHTML(S.arm, null, false);
+  if (S.live_hold) h += chipHTML('물체 인식 멈춤 · 경로 수정 중', null, false);   // live_objects hold (edit mode)
   if ($('badges').innerHTML !== h) $('badges').innerHTML = h;
 }
 
@@ -229,12 +250,17 @@ function renderSuggest() {          // chat folded: what 쿠옹이 understands n
 function renderChat() {
   const list = $('chat-list');
   $('chat-intro').classList.toggle('hidden', S.chat.length > 0);
-  $('intro-status').textContent = S.voice ? '쿠옹이가 듣고 있어요' : '쿠옹이 연결 대기';
+  $('intro-status').textContent = !S.voice ? '쿠옹이 연결 대기' : S.muted ? '음소거 중: 글로 입력해 주세요' : '쿠옹이가 듣고 있어요';
   let changed = false;
   for (const m of S.chat) {
-    if (list.querySelector(`[data-id="${m.id}"]`)) continue;
+    const old = list.querySelector(`[data-id="${m.id}"]`);
+    if (old) {                        // the user's bubble while they speak: the same bubble, its text grows
+      if (m.role === 'user' && old.textContent !== m.text) { old.textContent = m.text; changed = true; }
+      old.classList.toggle('partial', !!m.partial);
+      continue;
+    }
     const el = document.createElement('div');
-    el.className = `bubble ${m.role}`;
+    el.className = `bubble ${m.role}` + (m.partial ? ' partial' : '');
     el.dataset.id = m.id;
     list.insertBefore(el, list.querySelector('.tail'));
     if (m.role === 'kuong' && !firstChat) typeInto(el, m.text); else el.textContent = m.text;
@@ -242,7 +268,7 @@ function renderChat() {
   }
   firstChat = false;
   const bubbles = list.querySelectorAll('.bubble:not(.tail)');
-  for (let i = 0; i < bubbles.length - 60; i++) bubbles[i].remove();
+  for (let i = 0; i < bubbles.length - 1000; i++) bubbles[i].remove();   // every utterance of the run stays
   // tail: answer chips under the last question, or "쿠옹이가 듣고 있어요"
   const listening = (S.hint || '').includes('듣고 있어요');
   const sig = JSON.stringify([S.chips, listening]);
@@ -361,14 +387,15 @@ function renderActions() {
     items.push(['soft', '정지', () => act('stop'), false, 'pause.svg']);
   } else if (st === 'DONE') {
     items.push(['run', '실행 완료', null, true, 'check-big-white.svg']);
-    items.push(['soft', '처음 자리로', () => key('H'), !en.H]);
   } else if (st === 'ABORTED') {
     items.push(['soft', '계속 가기', () => act('answer', { command: 'resume', fields: { direction: 'forward' }, rev: S.rev }), false]);
     items.push(['soft', '돌아가기', () => act('answer', { command: 'resume', fields: { direction: 'back' }, rev: S.rev }), false]);
-    items.push(['soft', '처음 자리로', () => key('H'), !en.H]);
   } else if (st === 'HOLD') {
     items.push(['soft', '새 목표', () => key('N'), !en.N]);
   }
+  // HOME in every state (2026-12-07 "홈자세로 돌아가는건 조건없이 언제든"): stops a run, drops edits / checks, then
+  // the HOME path is validated and runs by itself if it passes (Session.cmd_go_home). Greyed while going HOME
+  if (!S.at_home) items.push(['soft', '홈으로', () => key('H'), !!S.going_home]);
   const sig = JSON.stringify(items.map((x) => [x[0], x[1], x[3], x[4]]) + S.rev);
   if (sig === actionsSig) return;
   actionsSig = sig;

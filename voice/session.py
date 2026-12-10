@@ -53,6 +53,10 @@ def clean_transcript(text: str) -> str:
     return ' '.join(_TRANSCRIPT_MARKUP.sub('', text).split())
 
 
+class ChatText(str):
+    """시뮬레이터 채팅창에 입력한 한 줄 (터미널 입력과 구분: 호출어 없이 받고, 터미널에 [채팅]으로 보인다)."""
+
+
 class LiveError(RuntimeError):
     """재연결로 해결할 수 없는 문제."""
 
@@ -64,20 +68,20 @@ class _Reconnect(Exception):
 
 
 class LiveAssistant:
-    """mic과 lines 중 하나만 준다. lines는 입력 문장이 들어오는 Queue (None = 입력 끝)."""
+    """말(mic)과 글(lines)을 함께 받는다 (2026-12-07 사용자: "채팅모드랑 음성모드랑 굳이 구분하지마. 늘 둘다 가능하게").
+    lines는 입력 문장이 들어오는 Queue: 터미널 한 줄(str), 시뮬레이터 채팅창 한 줄(ChatText), None = 터미널 입력 끝
+    (마이크가 없을 때만 대화를 끝낸다). lines를 주지 않으면 새로 만든다 (시뮬레이터 채팅만 들어온다)."""
 
     def __init__(self, cfg: Config, editor: FakeEditor, logger: TurnLogger, *,
                  mic=None, speaker=None, lines: Optional[asyncio.Queue] = None,
                  echo_input: bool = False) -> None:
-        if (mic is None) == (lines is None):
-            raise ValueError('mic과 lines 중 정확히 하나를 지정하세요.')
         self._cfg = cfg
         self._system = cfg.system_instruction()
         self._editor = editor
         self._logger = logger
         self._mic = mic
         self._speaker = speaker
-        self._lines = lines
+        self._lines = lines if lines is not None else asyncio.Queue()
         self._echo_input = echo_input
         self._gate = WakeGate(cfg.wake_spellings, cfg.wake_seconds, cfg.wake_fuzzy, call_words=cfg.call_words,
                               answer_seconds=cfg.answer_seconds)
@@ -89,11 +93,15 @@ class LiveAssistant:
         self._established = False
         self._tool_tasks: set[asyncio.Task] = set()
         self._turn_done = asyncio.Event()
+        self._turn_seq = 0
         self._reset_turn()
 
     def _reset_turn(self) -> None:
         self._fast_stopped = False
         self._turn = Turn()
+        self._turn_seq += 1               # 사용자 말풍선 하나 = 차례 하나 (말하는 동안 같은 말풍선을 고쳐 쓴다)
+        self._user_bubble_text = ''
+        self._user_bubble_final = False
         self._turn_has_tool = False
         self._spoke_after_tool = False
         self._completes_after_tool = 0
@@ -121,6 +129,10 @@ class LiveAssistant:
             # 손(핀치·마우스)으로 고치는 동안은 대화가 이어지는 것으로 본다: 열린 호출어 창만 다시 채운다
             loop = asyncio.get_running_loop()
             self._editor.on_activity = lambda: loop.call_soon_threadsafe(self._gate.extend)
+        if hasattr(self._editor, 'on_text'):
+            # 시뮬레이터 채팅창에 친 글: 터미널에 친 글과 같은 길로 대화에 들어간다
+            loop = asyncio.get_running_loop()
+            self._editor.on_text = lambda text: loop.call_soon_threadsafe(self._lines.put_nowait, ChatText(text))
         watcher = asyncio.create_task(self._watch_gate())
         try:
             await self._run_with_reconnect()
@@ -143,7 +155,7 @@ class LiveAssistant:
                     websockets.WebSocketException, json.JSONDecodeError) as exc:
                 reason = console.redact(f'{type(exc).__name__}: {exc}')
                 if not self._connected_once:
-                    raise LiveError(f'ChatKHU에 연결하지 못했습니다 ({reason}).') from None
+                    raise LiveError(f'{gateway.name()}에 연결하지 못했습니다 ({reason}).') from None
             if self._established:
                 failures = 0
             failures += 1
@@ -165,23 +177,24 @@ class LiveAssistant:
             await self._wait_setup(ws)
             self._connected_once = True
             self._established = True
-            console.info(f'ChatKHU 연결됨 (모델 {self._cfg.model}{", 이전 대화 재개" if resumed else ""}).')
+            console.info(f'{gateway.name()} 연결됨 (모델 {self._cfg.model}{", 이전 대화 재개" if resumed else ""}).')
             if self._mic is not None:
                 self._mic.discard_pending()
             receive = asyncio.create_task(self._receive_loop(ws))
-            send = asyncio.create_task(self._mic_loop(ws) if self._mic else self._text_loop(ws))
+            text = asyncio.create_task(self._text_loop(ws))       # 글: 늘 받는다 (터미널, 시뮬레이터 채팅창)
+            senders = {text} | ({asyncio.create_task(self._mic_loop(ws))} if self._mic else set())
             announce = asyncio.create_task(self._announce_loop(ws))
             try:
-                done, _ = await asyncio.wait({receive, send}, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait({receive, *senders}, return_when=asyncio.FIRST_COMPLETED)
             finally:  # 종료(Ctrl+C)로 취소될 때도 남은 작업을 정리한다
-                for task in (receive, send, announce, *self._tool_tasks):
+                for task in (receive, *senders, announce, *self._tool_tasks):
                     task.cancel()
-                await asyncio.gather(receive, send, announce, *self._tool_tasks, return_exceptions=True)
+                await asyncio.gather(receive, *senders, announce, *self._tool_tasks, return_exceptions=True)
             for task in done:
                 if not task.cancelled() and task.exception() is not None:
                     raise task.exception()
-            if send in done:
-                return  # 입력 끝 (종료)
+            if done & senders:
+                return  # 입력 끝 (q, 마이크 없이 터미널 입력이 끝남)
             raise _Reconnect('서버가 연결을 닫았습니다')
         finally:
             await ws.close()
@@ -248,11 +261,20 @@ class LiveAssistant:
 
     async def _mic_loop(self, ws) -> None:
         mute = self._cfg.mute_mic_while_speaking and self._speaker is not None
+        muted_before = False
         while True:
             chunk = await self._mic.read_chunk()
             pcm = chunk.pcm16
             if not pcm:
                 continue
+            # 시뮬레이터 화면의 음소거 버튼 (2026-12-07 사용자: "음소거 돼있으면 음성 입력은 안받는거야"): 무음을 보낸다
+            muted = bool(getattr(self._editor, 'mic_muted', False))
+            if muted != muted_before:
+                muted_before = muted
+                console.info('[음소거] ' + ('켜짐: 음성 입력을 받지 않습니다 (글 입력은 그대로).' if muted else '꺼짐: 다시 듣습니다.'))
+                self._hint('음소거 중: 글로 입력해 주세요' if muted else '쿠옹이가 듣고 있어요')
+            if muted:
+                pcm = bytes(len(pcm))
             # listen_while_moving: 움직이는 동안은 AI가 말해도 마이크를 연다 ("멈춰"가 묻히지 않게, 현장 확인 후에만)
             if mute and self._speaker.is_playing(MIC_MUTE_TAIL_S) and \
                     not (self._cfg.listen_while_moving and self._moving()):
@@ -261,27 +283,39 @@ class LiveAssistant:
                 'mimeType': INPUT_AUDIO_MIME, 'data': base64.b64encode(pcm).decode()}}}))
 
     async def _text_loop(self, ws) -> None:
+        """글로 한 말: 터미널 한 줄 또는 시뮬레이터 채팅창 한 줄. 마이크가 함께 켜져 있으면 터미널 입력이 끝나도(EOF)
+        대화는 이어진다."""
         while True:
-            console.raw('나> ', end='')
-            line = await self._lines.get()
-            if line is None:
-                console.raw()
-                return
-            line = line.strip()
-            if self._echo_input:
+            if self._mic is None:
+                console.raw('나> ', end='')
+            item = await self._lines.get()
+            if item is None:                    # 터미널 입력 끝
+                if self._mic is None:
+                    console.raw()
+                    return
+                continue                        # 마이크와 시뮬레이터 채팅창은 그대로
+            from_chat = isinstance(item, ChatText)
+            line = str(item).strip()
+            if self._echo_input and not from_chat:
                 console.raw(line)
             if not line:
                 continue
-            if line.lower() in QUIT_WORDS:
+            if not from_chat and line.lower() in QUIT_WORDS:
                 return
-            if line == '/fail':
+            if not from_chat and line == '/fail':
                 self._editor.fail_mode = not self._editor.fail_mode
                 console.info(f'fail 모드 {"켜짐" if self._editor.fail_mode else "꺼짐"}')
                 continue
             if not self._turn.empty:
                 self._finish_turn(note='다음 입력 전에 끝나지 않음')
             self._turn = Turn(user=line)
+            if from_chat:
+                console.info(f'[채팅] {line}')
+                self._gate.open_now()           # 채팅창에 친 글은 쿠옹이에게 한 말이다 (호출어 없이)
+            if from_chat or self._mic is not None:
+                self._user_printed = True       # 이미 보였다 (터미널에 친 글, 위의 [채팅] 줄)
             self._observe(line)
+            self._user_bubble(final=True)
             self._turn_done.clear()
             await ws.send(json.dumps({'clientContent': {
                 'turns': [{'role': 'user', 'parts': [{'text': line}]}], 'turnComplete': True}}))
@@ -328,6 +362,7 @@ class LiveAssistant:
             self._handle = update['newHandle']
 
         if 'toolCall' in msg:
+            self._user_bubble(final=True)              # 함수를 부른다 = 사용자 말이 끝났다
             self._turn_has_tool = True
             self._spoke_after_tool = False
             self._completes_after_tool = 0
@@ -344,14 +379,17 @@ class LiveAssistant:
             if heard:
                 self._turn.user += heard
                 self._observe(self._turn.user)
+                self._user_bubble(final=bool(content['inputTranscription'].get('finished')))
             said = content.get('outputTranscription', {}).get('text')
             if said:
                 self._turn.ai += said
                 self._mark_spoke()
+                self._user_bubble(final=True)          # AI가 답하기 시작했다 = 사용자 말이 끝났다
             for part in content.get('modelTurn', {}).get('parts', []):
                 data = part.get('inlineData', {}).get('data')
                 if data:
                     self._mark_spoke()
+                    self._user_bubble(final=True)
                     if self._speaker is not None:
                         self._speaker.enqueue(base64.b64decode(data))
             if content.get('interrupted') and self._speaker is not None:
@@ -380,9 +418,22 @@ class LiveAssistant:
             console.info(f'[사용자] {clean_transcript(self._turn.user)}')
             self._user_printed = True
 
+    def _user_bubble(self, final: bool) -> None:
+        """시뮬레이터 채팅방의 사용자 말풍선: 말하는 동안 실시간으로(입력 자막이 올 때마다 같은 말풍선을 고쳐 쓴다),
+        말이 끝나면(AI가 답하기 시작하거나 함수를 부르면) 바로 확정한다. 예전에는 AI 답까지 다 끝난 뒤에야 떴다."""
+        chat = getattr(self._editor, 'chat', None)
+        text = clean_transcript(self._turn.user)
+        if chat is None or not text or text.startswith('[알림]'):
+            return
+        if text == self._user_bubble_text and (self._user_bubble_final or not final):
+            return                                       # 바뀐 것 없음
+        self._user_bubble_text, self._user_bubble_final = text, final
+        chat('user', text, key=f'u{self._turn_seq}', partial=not final)
+
     def _finish_turn(self, note: str = '') -> None:
         turn = self._turn
         self._print_user()
+        self._user_bubble(final=True)                    # 아직 확정하지 않은 사용자 말풍선 (같은 말풍선)
         self._reset_turn()
         if not turn.empty:
             turn.user = clean_transcript(turn.user)
@@ -391,11 +442,8 @@ class LiveAssistant:
             if turn.ai:
                 console.info(f'[AI] {turn.ai}')
             chat = getattr(self._editor, 'chat', None)
-            if chat is not None:  # 시뮬레이터 화면 말풍선
-                if turn.user and not turn.user.startswith('[알림]'):
-                    chat('user', turn.user)
-                if turn.ai:
-                    chat('kuong', turn.ai)
+            if chat is not None and turn.ai:  # 시뮬레이터 화면 말풍선 (사용자 말풍선은 _user_bubble이 이미 보냈다)
+                chat('kuong', turn.ai)
             self._logger.write(turn, fail_mode=self._editor.fail_mode)
             if turn.user and not turn.user.startswith('[알림]'):
                 self._gate.close_question()   # 질문의 답은 한 번만 (함수를 불렀든 "아니"였든)

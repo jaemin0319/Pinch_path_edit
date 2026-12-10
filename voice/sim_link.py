@@ -17,7 +17,14 @@
                 path_changed로 돌려준다
   stop_motion → stop (말이 들리자마자 세션이 stop_now로 먼저 멈춘다), continue_motion → resume(forward)
   go_back → 멈춘 뒤면 resume(back), 목표에 도착한 뒤면 return_reverse (가던 길을 거꾸로, 검증 후 자동 이동)
+  clear_paths → clear_paths : 경로를 모두 지우고 처음 켰을 때 화면으로 (팔은 움직이지 않는다, 물체 목록은 남는다;
+                2026-12-07 사용자: "경로 다 지워줘 이러면 다 지워지게")
+  go_home     → return_home : 어느 상태에서든 홈 자세로 (움직이는 중이면 멈춘 뒤, 수정·검증·경로 계획은 버리고). 홈까지 곧장
+                가는 직선 경로를 먼저 (안 되면 위로 올라갔다가) 검증하고 통과하면 바로 움직인다 (2026-12-07 사용자:
+                "홈자세로 돌아가는건 조건없이 언제든", "다른곳 들르지말고 바로 홈으로 직선경로 만드는걸 우선으로")
   edit_return_path → edit_return, new_target → new_target, save_paths → save_paths
+  remove_objects → remove_objects(keep_ids | remove_ids, remove_unknown, scan) : 카메라 물체를 지금 목록에서 지운다
+                (다시 찾으면 돌아온다). id는 find_objects가 받은 스캔 번호에 묶어 보낸다
 - 손(마우스 끌기, 핀치)으로 고치면 "경로를 수정했어요."라고 알리고, 열린 호출어 창을 다시 채운다(on_activity).
   손 입력이 거절된 이유(수정 모드 아님, 깊이 없음 등)는 말하지 않는다: 시뮬레이터 화면(알림 줄, 손가락 옆)에만 보인다.
 - 두 단계: 가는 길을 고쳐 목표까지 간 뒤, 돌아오는 길을 고치거나 가던 길을 거꾸로 돌아온다.
@@ -50,10 +57,20 @@ ASK_STOPPED = '계속 갈까요, 돌아갈까요?'
 ASK_RETURN = '돌아오는 길을 수정할까요, 가던 길 그대로 반대로 돌아갈까요?'
 ASK_ARRIVED = '목표에 도착했어요. ' + ASK_RETURN
 ASK_HOME = '처음 자리로 돌아왔어요. 새 목표로 다시 해 볼까요?'
+HOME_DONE = '홈 자세로 돌아왔어요.'
+AT_HOME = '이미 홈 자세예요.'
+PATHS_CLEARED = '경로를 모두 지웠어요.'
+NO_PATHS = '지울 경로가 없어요.'
 ASK_RUN = '검증 후 이동할까요?'
 # 시연 지점 (pinch_sim --stations): S 설거지 바구니에서 B 국그릇 / C 밥그릇을 골라 다녀온다. 둘 다 다녀오면 다시 이동할지 묻는다
 ASK_WHERE = '어디로 갈까요?'   # S에 도착하면 바로 (처음). "쿠옹아"라고 부르면 다시 묻는다
 ASK_AGAIN = '두 곳 모두 다녀왔어요. 다시 이동할까요?'   # 둘 다 다녀온 뒤 (응 -> 새 한 바퀴, 어디로 갈까요?)
+# 카메라 물체 경로 (pinch_sim --objects): 물체에 도착하면 돌아오는 길을 묻지 않는다. 팔은 그 자리에 있고,
+# 다음 물체로 가는 경로는 거기서 만든다 (물병 -> 큐브 -> 물병 ...)
+ASK_NEXT_OBJECT = '다음은 어느 물체로 갈까요?'
+AT_OBJECT = '물체 위에 도착했어요. ' + ASK_NEXT_OBJECT
+BACK_AT_ROUTE_START = '출발한 자리로 돌아왔어요. ' + ASK_NEXT_OBJECT
+HOME_NEXT_OBJECT = HOME_DONE + ' ' + ASK_NEXT_OBJECT
 # 앱의 질문 → 답이 될 수 있는 함수 (호출어 없이 받는 것은 이 함수들뿐이다. 멈춤은 언제나 된다)
 QUESTION_FUNCTIONS = {
     ASK_STOPPED: frozenset({'continue_motion', 'go_back'}),
@@ -61,25 +78,31 @@ QUESTION_FUNCTIONS = {
     ASK_ARRIVED: frozenset({'edit_return_path', 'start_edit', 'go_back'}),
     ASK_HOME: frozenset({'new_target', 'save_paths'}),
     ASK_RUN: frozenset({'validate_and_move'}),
+    ASK_NEXT_OBJECT: frozenset({'go_via_objects', 'find_objects', 'go_back'}),
+    AT_OBJECT: frozenset({'go_via_objects', 'find_objects', 'go_back'}),
+    BACK_AT_ROUTE_START: frozenset({'go_via_objects', 'find_objects'}),
+    HOME_NEXT_OBJECT: frozenset({'go_via_objects', 'find_objects'}),
 }
 EDIT_GUIDE = '경로 수정 후 수정 완료를 말해 주세요.'   # 수정 모드가 실제로 켜진 뒤 (가는 길·돌아오는 길 모두)
 ARM_SAY = {   # 실물 팔(pinch_sim --real-arm)이 검증·이동을 받지 않는 이유: 검증 실패가 아니다
     'ARM_NOT_ARMED': '실물 로봇팔이 아직 무장 전이에요. 실물 제어 창에서 y를 눌러 주세요.',
     'ARM_DISCONNECTED': '실물 로봇팔과 연결되어 있지 않아요.',
 }
+STATE_SAY = {   # 지금 상태라서 못 하는 것 (정해진 문장 그대로)
+    'AT_OBJECT': '지금은 도착해서 멈춰 있어요. 다음 물체를 말씀해 주세요.',
+}
 MOVE_START = '이동을 시작할게요.'
 PASSED_MOVE = '검증을 통과했어요. 이동을 시작할게요.'
 PASSED_WAIT = '검증을 통과했어요. Y 버튼을 누르면 이동해요.'
 ROUTE_READY = '물체를 피해 가는 경로를 만들었어요. 손으로 고칠 수 있고, 이대로 가자라고 하면 바로 움직여요.'
-OBJECT_SCAN_TIMEOUT_S = 40.0
+OBJECT_SCAN_TIMEOUT_S = 100.0   # Gemini: 4-12 s; a hung request is cut at 30 s and tried again (up to 3 tries)
 ROUTE_PLAN_TIMEOUT_S = 60.0
 BACK_TO_EDIT = '시작한 자리로 돌아왔어요. 경로를 더 고치거나 수정 완료라고 말씀해 주세요.'
 HAND_EDITED = '경로를 수정했어요.'
 HAND_EDIT_QUIET_S = 1.0   # 손(마우스·핀치)으로 고친 뒤 이 시간 동안 또 고치지 않으면 한 번만 알린다
-CALIB_NOTICE = {
-    'moved': '카메라가 움직인 것 같아요. 다시 보정하기 전에는 손가락 3D 수정을 쓸 수 없어요. 마우스로는 고칠 수 있어요.',
-    'not_visible': '기준 표지가 안 보여서 카메라 정합을 확인할 수 없어요. 손가락 3D 수정을 잠시 쓸 수 없어요.',
-}
+# 카메라 정합은 확인용이다: 아무 기능도 끄지 않고, 시뮬레이터 오른쪽 위에 xy 오차로만 보인다. 말하지 않는다
+# (2026-12-07 사용자: "정합이 안맞는다고 손인식 못하고 그런건 없게해. 정합은 그냥 확인용으로 둬").
+CALIB_NOTICE: dict = {}
 
 FAIL_REASON = {
     'path_wellformed': '경로 모양이 잘못됐어요', 'start_matches_robot': '경로 시작점이 로봇 위치와 달라요',
@@ -116,10 +139,13 @@ class SimEditor:
             raise SimLinkError(f'시뮬레이터에 연결하지 못했습니다: {exc}') from exc
         self.rev = 0
         self.status: dict = {}
+        self._objects_scan: int | None = None   # 모델이 아는 물체 id(g0, u14 ...)가 나온 스캔 (find_objects 결과)
         self._stopped_at = 0.0
         self._stop_seq = 0        # 멈춤마다 +1, 계속/돌아가기 명령마다 +1 (5초 질문 취소)
         self._hand_timer: threading.Timer | None = None
         self.on_activity: Callable[[], None] | None = None   # 손으로 고쳤을 때 (세션이 호출어 창을 다시 채운다)
+        self.on_text: Callable[[str], None] | None = None    # 시뮬레이터 채팅창에 친 글 (세션이 대화로 넣는다)
+        self.mic_muted = False    # 시뮬레이터 화면의 음소거 버튼: 켜져 있으면 음성 입력을 받지 않는다 (글은 받는다)
         self.connected = True
         self.refused = ''
         self.announcements: queue.Queue[str] = queue.Queue()
@@ -157,6 +183,12 @@ class SimEditor:
                     with self._cv:
                         self._results[msg.get('request_id', '')] = msg
                         self._cv.notify_all()
+                elif msg.get('type') == 'mic_mute':       # 시뮬레이터 화면의 음소거 버튼 (2026-12-07)
+                    self.mic_muted = bool(msg.get('on'))
+                elif msg.get('type') == 'user_text':      # 시뮬레이터 채팅창에 친 한 줄 (2026-12-07)
+                    text = ' '.join(str(msg.get('text', '')).split())
+                    if text and self.on_text is not None:
+                        self.on_text(text)
                 elif msg.get('type') == 'event':
                     if msg.get('kind') == 'execution_end' and msg.get('state') == 'ABORTED':
                         self._stopped_at = time.time()
@@ -233,7 +265,10 @@ class SimEditor:
         return None
 
     def wake_question(self) -> str | None:
-        """시연 지점: 로봇이 S(바구니)에 있고 다음 곳을 고를 차례면, 사용자가 "쿠옹아"라고 부를 때 다시 물을 질문."""
+        """시연 지점: 로봇이 S(바구니)에 있고 다음 곳을 고를 차례면, 사용자가 "쿠옹아"라고 부를 때 다시 물을 질문.
+        물체 경로로 도착해 있으면 다음 물체를 묻는다."""
+        if self.status.get('state') == 'DONE' and (self.status.get('last_exec') or {}).get('objects'):
+            return ASK_NEXT_OBJECT
         st = self.status.get('stations') or {}
         if not st or not st.get('at_base') or self.status.get('state') not in ('DONE', 'HOLD'):
             return None
@@ -244,11 +279,13 @@ class SimEditor:
         code = res.get('reason_code', 'refused')
         st = res.get('status') or self.status
         if code in ('NOT_EDITABLE', 'NOT_ALLOWED', 'BUSY', 'BUSY_EXECUTING', 'NO_PATH'):
-            last = (st.get('last_exec') or {}).get('phase')
-            code = {'DONE': 'ARRIVED_TARGET' if last == 'outbound' else 'ARRIVED_HOME',
+            last_exec = st.get('last_exec') or {}
+            last = last_exec.get('phase')
+            code = {'DONE': 'AT_OBJECT' if last_exec.get('objects') else
+                    'ARRIVED_TARGET' if last == 'outbound' else 'ARRIVED_HOME',
                     'ABORTED': 'STOPPED', 'EXECUTING': 'MOVING', 'VALIDATING': 'VALIDATING'}.get(st.get('state'), code)
-        if code in ARM_SAY:                    # 정해진 문장 그대로 말한다 (모델이 "검증에 실패했어요"로 바꾸지 않게)
-            return {'status': 'failed', 'reason': code.lower(), 'say': ARM_SAY[code]}
+        if code in ARM_SAY or code in STATE_SAY:   # 정해진 문장 그대로 말한다 (모델이 "검증에 실패했어요"로 바꾸지 않게)
+            return {'status': 'failed', 'reason': code.lower(), 'say': ARM_SAY.get(code) or STATE_SAY[code]}
         return {'status': 'failed', 'reason': code.lower()}
 
     def hint(self, text: str) -> None:
@@ -259,12 +296,16 @@ class SimEditor:
             except OSError:
                 pass
 
-    def chat(self, role: str, text: str) -> None:
-        """시뮬레이터 화면의 대화 말풍선 (role: user | kuong)."""
+    def chat(self, role: str, text: str, key: str | None = None, partial: bool = False) -> None:
+        """시뮬레이터 화면의 대화 말풍선 (role: user | kuong). key: 같은 key의 말풍선을 새로 만들지 않고 고쳐 쓴다
+        (말하는 동안의 사용자 말풍선), partial: 아직 말하는 중."""
         text = text.replace('«', '').replace('»', '').strip()   # 알림 문장 표시(« »)는 말풍선에 넣지 않는다
         if self.connected and text:
+            msg = {'v': PROTOCOL, 'type': 'chat', 'role': role, 'text': text}
+            if key:
+                msg.update(key=str(key), partial=bool(partial))
             try:
-                self._send({'v': PROTOCOL, 'type': 'chat', 'role': role, 'text': text})
+                self._send(msg)
             except OSError:
                 pass
 
@@ -279,14 +320,20 @@ class SimEditor:
         # 직전 말 수정의 단계는 수정 기록이 바뀔 때만 잊는다. 멈춤·이동·수정 완료 뒤 같은 길의 수정으로
         # 돌아오면(back_to_edit) "조금만 더"가 그 수정을 이어서 조절해야 하기 때문이다.
         if name in ('undo_edit', 'reset_edit', 'new_target', 'edit_return_path', 'set_target_from_camera',
-                    'go_to_station', 'go_via_objects'):
+                    'go_to_station', 'go_via_objects', 'clear_paths'):
             self.ladder.forget()
         if name == 'find_objects':
             return self._find_objects()
         if name == 'go_via_objects':
             return self._go_via_objects(args.get('object_ids'))
+        if name == 'remove_objects':
+            return self._remove_objects(args)
         if name == 'go_now':
             return self._go_now()
+        if name == 'go_home':
+            return self._go_home()
+        if name == 'clear_paths':
+            return self._clear_paths()
         if name == 'go_to_station':
             return self._go_to_station(args.get('station'))
         if name == 'set_target_from_camera':
@@ -337,8 +384,64 @@ class SimEditor:
             return {'status': 'failed', 'reason': 'scan_timeout'}
         if objs.get('state') == 'failed':
             return {'status': 'failed', 'reason': 'scan_failed'}
-        return {'status': 'applied', 'objects': objs.get('objects', []),
-                'unknown_obstacles': objs.get('unknown_obstacles', 0)}
+        self._objects_scan = objs.get('scan')
+        out = {'status': 'applied', 'objects': objs.get('objects', []),
+               'unknown_obstacles': objs.get('unknown_obstacles', 0)}
+        if objs.get('error'):
+            # Gemini did not answer (timeout, network, quota): depth still found the obstacles, but nothing has a
+            # name, so "빨간 큐브로 가" cannot be done from this scan - say so instead of "물체를 찾지 못했어요"
+            out['names_failed'] = True
+            out['names_error'] = 'quota' if '429' in str(objs['error']) else 'no_answer'
+            if objs.get('names_from_previous_scan'):    # 지난 스캔의 이름을 같은 자리 물체에 붙였다
+                out['names_from_previous_scan'] = True
+        return out
+
+    def _object_list(self, objs: dict) -> dict[str, Any]:
+        """지금 시뮬레이터의 물체 목록 (다시 찍지 않는다). 이 목록의 id로 다시 부르게 한다."""
+        self._objects_scan = objs.get('scan')
+        return {'objects': objs.get('objects', []), 'unknown_obstacles': objs.get('unknown_obstacles', 0)}
+
+    def _remove_objects(self, args: dict[str, Any]) -> dict[str, Any]:
+        """"A, B만 남기고 다 지워"(keep) / "A 지워"(remove) / "하얀 상자 지워"(remove_unknown): 지금 물체 목록에서만 지운다.
+        지운 물체는 화면에 안 그리고 그 뒤에 만드는 경로가 피하지 않는다. 다시 찾으면(find_objects) 모두 돌아온다.
+        id는 그 id가 나온 스캔에 묶어 보낸다: 그 사이 다시 찍었으면(번호가 바뀜) 지우지 않고 새 목록을 돌려준다."""
+        def ids(v):
+            if v is None or v == []:
+                return None                   # 빈 목록 = 말하지 않음 (모든 물체를 남기거나 지우는 뜻으로 읽지 않는다)
+            if not isinstance(v, list) or not all(isinstance(i, str) and i for i in v):
+                raise ValueError
+            return v
+        try:
+            keep, remove = ids(args.get('keep_object_ids')), ids(args.get('remove_object_ids'))
+        except ValueError:
+            return {'status': 'error', 'reason': 'bad_objects'}
+        unknown = args.get('remove_unknown') is True
+        if (keep is None and remove is None and not unknown) or (keep is not None and remove is not None):
+            return {'status': 'error', 'reason': 'bad_objects'}
+        objs = (self.status.get('objects') or {})
+        if self._objects_scan is None:
+            if not objs.get('objects') and not objs.get('unknown_obstacles'):
+                return {'status': 'failed', 'reason': 'no_objects'}
+            # 이 대화에서 아직 목록을 받지 않았다: id를 짐작하게 두지 않고 지금 목록을 주고 다시 부르게 한다
+            return {'status': 'failed', 'reason': 'objects_unknown', **self._object_list(objs)}
+        fields: dict[str, Any] = {'remove_unknown': unknown, 'scan': self._objects_scan}
+        if keep is not None:
+            fields['keep_ids'] = keep
+        if remove is not None:
+            fields['remove_ids'] = remove
+        res = self._command('remove_objects', **fields)
+        if not res.get('accepted'):
+            code = str(res.get('reason_code', 'refused'))
+            now = (res.get('status') or self.status).get('objects') or {}
+            if code in ('STALE_OBJECTS', 'NO_SUCH_OBJECT'):
+                return {'status': 'failed', 'reason': code.lower(), **self._object_list(now)}
+            if code in ('NO_OBJECTS', 'SCANNING', 'NOTHING_TO_REMOVE', 'BAD_OBJECTS'):
+                return {'status': 'failed', 'reason': code.lower()}
+            return self._refusal(res)
+        det = res.get('detail') or {}
+        return {'status': 'applied', 'removed': det.get('removed_now', []),
+                'removed_unknown': det.get('removed_unknown_now', 0),
+                'objects': det.get('objects', []), 'unknown_obstacles': det.get('unknown_obstacles', 0)}
 
     def _go_via_objects(self, ids) -> dict[str, Any]:
         """물체를 차례로 찍고 마지막 물체로 가는 경로 (시뮬레이터가 다른 물체를 피해 계획, 백그라운드)."""
@@ -347,16 +450,26 @@ class SimEditor:
         res = self._command_fresh('object_route', object_ids=ids)
         if not res.get('accepted'):
             code = str(res.get('reason_code', 'refused'))
-            if code in ('NO_OBJECTS', 'NO_SUCH_OBJECT', 'OBJECT_NOT_MEASURED', 'PLANNING', 'BAD_OBJECTS'):
+            if code in ('NO_OBJECTS', 'NO_SUCH_OBJECT', 'OBJECT_NOT_MEASURED', 'PLANNING', 'BAD_OBJECTS',
+                        'ALREADY_THERE'):
                 return {'status': 'failed', 'reason': code.lower()}
             return self._refusal(res)
         st = self._wait_status('route_state', ('ready', 'failed'), ROUTE_PLAN_TIMEOUT_S)
         if not st:
             return {'status': 'failed', 'reason': 'plan_timeout'}
         if st.get('route_state') == 'failed':
-            return {'status': 'failed', 'reason': 'no_path', 'detail': str(st.get('route_error', ''))[:120]}
-        labels = ((st.get('route') or {}).get('labels')) or ids
-        return {'status': 'applied', 'route': labels, 'edit_mode': bool(st.get('edit_mode')), 'say': ROUTE_READY}
+            out = {'status': 'failed', 'reason': 'no_path', 'detail': str(st.get('route_error', ''))[:200]}
+            if st.get('route_blocked'):     # 그 물체 위로 내려가면 팔이 다른 물체에 너무 가깝다 (5 cm 위까지 봤다)
+                out['blocked'] = [{'object': b.get('label'), 'because_of': b.get('because_of')}
+                                  for b in st['route_blocked']]
+            return out
+        route = st.get('route') or {}
+        out = {'status': 'applied', 'route': route.get('labels') or ids, 'edit_mode': bool(st.get('edit_mode')),
+               'say': ROUTE_READY}
+        if route.get('raised'):             # 바로 위 1 cm는 옆 물체 때문에 안 돼서 더 높이 멈춘다
+            out['raised'] = [{'object': r.get('label'), 'height_cm': r.get('height_cm'),
+                              'because_of': r.get('because_of')} for r in route['raised']]
+        return out
 
     def _go_now(self) -> dict[str, Any]:
         """"이대로 가자": 묻지 않는다. 미리 검증을 통과한 경로면 바로 움직이고, 검증 중이면 통과하는 순간 움직인다."""
@@ -424,6 +537,32 @@ class SimEditor:
         if (res.get('status') or {}).get('state') == 'EXECUTING':
             return {'status': 'moving'}                      # 이미 통과한 그 경로: 바로 움직인다
         return {'status': 'validating', 'next': 'moves_if_passed'}
+
+    def _clear_paths(self) -> dict[str, Any]:
+        """경로를 모두 지운다: 상태를 묻지 않고 보낸다 (판번호 확인도 없다). 움직이는 중이면 시뮬레이터가 먼저 멈춘다."""
+        self._stop_seq += 1                    # 멈춘 뒤 "계속 갈까요, 돌아갈까요?" 질문 취소
+        res = self._command('clear_paths')
+        if not res.get('accepted'):
+            return self._refusal(res)
+        code = res.get('detail') or ''
+        if code == 'STOPPING':
+            return {'status': 'stopping', 'next': 'clear_after_stop'}
+        return {'status': 'applied', 'say': NO_PATHS if code == 'NOTHING' else PATHS_CLEARED}
+
+    def _go_home(self) -> dict[str, Any]:
+        """홈 자세로: 상태를 묻지 않고 보낸다 (판번호 확인도 없다). 시뮬레이터가 멈추고, 경로를 만들고, 검증 후 바로 움직인다."""
+        self._stop_seq += 1                    # 멈춘 뒤 "계속 갈까요, 돌아갈까요?" 질문 취소
+        res = self._command('return_home')
+        if not res.get('accepted'):
+            return self._refusal(res)
+        code = res.get('detail') or ''
+        if code == 'AT_HOME':
+            return {'status': 'applied', 'say': AT_HOME}
+        if code == 'ALREADY_GOING_HOME':
+            return {'status': 'moving'}
+        if code == 'STOPPING':
+            return {'status': 'stopping', 'next': 'home_after_stop'}
+        return {'status': 'validating', 'next': 'auto_run_if_passed'}
 
     def _motion(self, name: str) -> dict[str, Any]:
         if name == 'stop_motion':
@@ -568,8 +707,14 @@ def _announcement(ev: dict) -> str:
         if ev.get('state') != 'DONE' or data.get('next'):
             return ''   # 멈춤: stop_motion 결과로 말하고 5초 뒤 묻는다 / 돌아가서 수정으로: back_to_edit에서 말한다
         last = (status.get('last_exec') or {})
+        if last.get('kind') == 'return_home':   # 홈으로 (go_home, H, 화면의 홈으로 버튼)
+            if status.get('stations'):
+                return HOME_DONE
+            return HOME_NEXT_OBJECT if status.get('objects') is not None else ASK_HOME
         if status.get('stations'):
             return _station_arrival(status, last)
+        if last.get('objects'):              # 물체 경로: 돌아오는 길을 묻지 않는다. 다음 물체는 지금 자리에서 간다
+            return AT_OBJECT if last.get('phase') == 'outbound' else BACK_AT_ROUTE_START
         if last.get('phase') != 'outbound':
             return ASK_HOME
         # 거꾸로 오던 길에서 멈추고 돌아가 목표 자리로 돌아왔으면 도착 인사 없이 다시 묻는다

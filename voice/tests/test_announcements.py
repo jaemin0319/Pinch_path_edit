@@ -33,10 +33,10 @@ def test_arrival_back_to_edit_and_cancelled_booking():
     assert '자동 이동 예약이 취소' in _announcement(ev('auto_run_cancelled', data={'reason': 'voice link lost'}))
 
 
-def test_calibration_is_spoken_hand_refusals_only_on_screen():
-    assert '다시 보정' in _announcement(ev('calib', data={'calib': 'moved'}))
-    assert _announcement(ev('calib', data={'calib': 'verified'})) == ''
-    for reason in ('not_edit_mode', 'calib_unverified', 'no_depth', 'depth_lost', 'rgb_depth_out_of_sync'):
+def test_calibration_and_hand_refusals_only_on_screen():
+    for state in ('moved', 'not_visible', 'verified'):       # 정합은 확인용: 화면 오른쪽 위에만 (말하지 않는다)
+        assert _announcement(ev('calib', data={'calib': state})) == ''
+    for reason in ('not_edit_mode', 'no_depth', 'depth_lost', 'rgb_depth_out_of_sync'):
         assert _announcement(ev('hand_refused', data={'reason': reason})) == ''   # 시뮬레이터 화면에만 보인다
 
 
@@ -64,3 +64,22 @@ def test_finish_before_the_real_arm_is_armed_says_so_without_asking():
     assert ed._finish()['reason'] == 'arm_disconnected'
     ed.status['real_arm'] = {'up': True, 'gate': ''}
     assert ed._finish() == {'status': 'asking'} and ed.announcements.get_nowait() == ASK_RUN
+
+
+def test_object_routes_ask_for_the_next_object_not_the_way_back():
+    """물체 경로로 도착하면 돌아오는 길을 묻지 않는다: 팔은 그 자리에 있고 다음 물체를 묻는다 (물병 -> 큐브 -> ...)."""
+    from voice.sim_link import AT_OBJECT, BACK_AT_ROUTE_START, STATE_SAY
+    out = {'phase': 'outbound', 'kind': 'outbound', 'objects': ['green bottle']}
+    assert _announcement(ev('execution_end', 'DONE', last_exec=out)) == AT_OBJECT
+    back = {'phase': 'return', 'kind': 'return_reverse', 'objects': ['green bottle']}
+    assert _announcement(ev('execution_end', 'DONE', last_exec=back)) == BACK_AT_ROUTE_START
+    assert '돌아오는 길' not in AT_OBJECT
+    assert SimEditor.question_functions(AT_OBJECT) == {'go_via_objects', 'find_objects', 'go_back'}
+    assert SimEditor.question_functions(BACK_AT_ROUTE_START) == {'go_via_objects', 'find_objects'}
+    ed = SimEditor.__new__(SimEditor)
+    ed.status = {'state': 'DONE', 'last_exec': out}
+    assert ed._refusal({'reason_code': 'NOT_EDITABLE'}) == {'status': 'failed', 'reason': 'at_object',
+                                                            'say': STATE_SAY['AT_OBJECT']}
+    assert ed.wake_question() == '다음은 어느 물체로 갈까요?'
+    ed.status = {'state': 'DONE', 'last_exec': {'phase': 'outbound', 'kind': 'outbound', 'objects': None}}
+    assert ed._refusal({'reason_code': 'NOT_EDITABLE'})['reason'] == 'arrived_target'      # 보통 목표는 그대로

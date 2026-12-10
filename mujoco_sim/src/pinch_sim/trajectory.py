@@ -6,10 +6,14 @@ rounded up to dt_plan; positions lie on a natural cubic spline through that segm
 solution (no re-seeding: a failure is reported, not hidden). The joint samples
 are interpolated by a clamped CubicSpline. Joint speed cap (2026-10-12): if the fastest joint
 exceeds its planning target (limits.joint_speed_max_deg_s x joint_speed_plan_ratio, see
-model.joint_speed_plan_rad_s) or |qdd| exceeds qdd_max, the WHOLE time axis is stretched by one
-common factor k, q(t) -> q(t/k): every joint's velocity is divided by the same k (relative speeds and
-simultaneous arrival kept, geometry unchanged); k = 1 when the motion is already within the limits.
-The validator then re-samples THIS spline densely; that is what gets executed.
+model.joint_speed_plan_rad_s) or |qdd| exceeds qdd_max, time is stretched by a common factor k for every
+joint (relative speeds and simultaneous arrival kept, geometry unchanged); k = 1 when the motion is already
+within the limits. Since 2026-11-23 ("속도 제한 풀어") k is found for EACH segment between stops, not for the
+whole path: every segment starts and ends at rest (min-jerk), so a slow lift is no longer stretched as much as
+the one fast descent of the route (an object route over the bottle: 25 s -> about 13 s). A segment is
+stretched by re-sampling its IK solutions over the same normalised min-jerk phase u with more samples of the
+same dt (knots stay uniform; the count is rounded up, so the fastest joint ends at most one sample's share
+below the target). The validator then re-samples THIS spline densely; that is what gets executed.
 """
 from __future__ import annotations
 
@@ -138,28 +142,73 @@ def common_speed_scale(qd_peak, limit: float) -> float:
     return 1.0 if m == 0.0 or m <= limit else limit / m
 
 
-def build_trajectory(timing: CartesianTiming, ik: IKTrack, cfg: dict) -> tuple[JointTrajectory, dict]:
-    """Spline the IK samples, then stretch time by one common factor until the speed cap and |qdd| hold.
+def _segments(timing: CartesianTiming) -> list[tuple[int, int]]:
+    """Sample index ranges [a, b] between consecutive stops (each a min-jerk move from rest to rest)."""
+    t = np.asarray(timing.t_s, float)
+    stops = list(getattr(timing, "stop_t_s", []) or [])
+    if len(stops) < 2:
+        return [(0, len(t) - 1)]
+    idx = sorted({int(np.argmin(np.abs(t - s))) for s in stops} | {0, len(t) - 1})
+    return [(a, b) for a, b in zip(idx[:-1], idx[1:]) if b > a]
 
-    Stretching the clamped spline's knot times by k gives exactly q(t/k), so velocities scale by 1/k and
-    accelerations by 1/k^2 for every joint at once."""
+
+def _resample(timing: CartesianTiming, q: np.ndarray, segs, counts, dt: float):
+    """Segment [a, b] with counts[i] steps of dt over the same normalised phase u = (j - a) / (b - a): the same
+    geometry and min-jerk progress, slower. IK solutions are interpolated in u (stops kept exactly)."""
+    qs, ps = [q[:1]], [timing.p_m[:1]]
+    for (a, b), n in zip(segs, counts):
+        if n == b - a:
+            qs.append(q[a + 1:b + 1])
+            ps.append(timing.p_m[a + 1:b + 1])
+            continue
+        u0, u1 = np.linspace(0.0, 1.0, b - a + 1), np.arange(1, n + 1) / n
+        if b - a >= 3:
+            qs.append(CubicSpline(u0, q[a:b + 1], axis=0)(u1))
+        else:
+            qs.append(np.column_stack([np.interp(u1, u0, q[a:b + 1, k]) for k in range(q.shape[1])]))
+        ps.append(np.column_stack([np.interp(u1, u0, timing.p_m[a:b + 1, k]) for k in range(3)]))
+    qq, pp = np.vstack(qs), np.vstack(ps)
+    return np.arange(len(qq)) * dt, qq, pp
+
+
+def build_trajectory(timing: CartesianTiming, ik: IKTrack, cfg: dict) -> tuple[JointTrajectory, dict]:
+    """Spline the IK samples, then stretch each segment between stops by its own common factor until the speed
+    cap and |qdd| hold in it (velocities scale by 1/k, accelerations by 1/k^2 for every joint of the segment).
+    time_scale = the stretched duration / the Cartesian timing's duration."""
     lim, tc = cfg["limits"], cfg["timing"]
     v_lim, a_lim = joint_speed_plan_rad_s(cfg), lim["qdd_max_rad_s2"]   # cap x plan ratio (tracking headroom)
-    scale, history = 1.0, []
+    t0 = np.asarray(timing.t_s, float)
+    dt = float(np.median(np.diff(t0))) if len(t0) > 1 else float(tc.get("dt_plan_s", 0.01))
+    segs = _segments(timing)
+    n0 = np.array([b - a for a, b in segs])
+    k, history = np.ones(len(segs)), []
     for it in range(tc["max_retime_iter"] + 2):
-        traj = JointTrajectory(timing.t_s * scale, ik.q, timing.t_s * scale, timing.p_m, scale)
-        _, _, qd, qdd = traj.dense(tc["dt_check_s"])
+        counts = np.maximum(n0, np.ceil(n0 * k - 1e-9).astype(int))
+        if np.array_equal(counts, n0):
+            t, q, p, scale = t0, ik.q, timing.p_m, 1.0
+        else:
+            t, q, p = _resample(timing, ik.q, segs, counts, dt)
+            scale = float(t[-1] / t0[-1]) if t0[-1] > 0 else 1.0
+        traj = JointTrajectory(t, q, t, p, scale)
+        td, _, qd, qdd = traj.dense(tc["dt_check_s"])
+        edges = t[np.concatenate([[0], np.cumsum(counts)])]
+        v_seg, a_seg = np.zeros(len(segs)), np.zeros(len(segs))
+        for i in range(len(segs)):
+            sel = (td >= edges[i] - 1e-9) & (td <= edges[i + 1] + 1e-9)
+            if sel.any():
+                v_seg[i] = np.max(np.abs(qd[sel])) / v_lim
+                a_seg[i] = np.max(np.abs(qdd[sel])) / a_lim
         peak = np.max(np.abs(qd), axis=0)
-        v_ratio = float(peak.max() / v_lim)
-        a_ratio = float(np.max(np.abs(qdd)) / a_lim)
+        v_ratio, a_ratio = float(v_seg.max()), float(a_seg.max())
         history.append({"scale": scale, "duration_s": traj.duration, "v_ratio": v_ratio, "a_ratio": a_ratio,
-                        "qd_peak_deg_s": np.degrees(peak).round(3).tolist()})
+                        "qd_peak_deg_s": np.degrees(peak).round(3).tolist(),
+                        "segment_scales": (counts / np.maximum(n0, 1)).round(4).tolist()})
         if (v_ratio <= 1.0 and a_ratio <= 1.0) or it == tc["max_retime_iter"] + 1:
             break
-        # speed: exactly 1 / common_speed_scale; acceleration scales with k^2. A dense-sampling residue of
-        # ~1e-6 can remain after the exact factor, hence the tiny bump on later iterations.
-        k = max(1.0 / common_speed_scale(peak, v_lim), np.sqrt(a_ratio), 1.0) * (1.0 if it == 0 else 1.0 + 1e-6)
-        scale *= k
+        # speed: exactly the peak / target of the segment; acceleration scales with k^2. A dense-sampling residue
+        # of ~1e-6 can remain after the exact factor, hence the tiny bump on later iterations.
+        grow = np.maximum.reduce([v_seg, np.sqrt(a_seg), np.ones(len(segs))]) * (1.0 if it == 0 else 1.0 + 1e-6)
+        k = np.where(grow > 1.0, counts / np.maximum(n0, 1) * grow, k)   # from the stretch measured
     if traj.duration > tc["max_duration_s"]:
         history.append({"stopped": f"stretched duration {traj.duration:.2f}s exceeds max_duration_s"})
     return traj, {"retime": history}

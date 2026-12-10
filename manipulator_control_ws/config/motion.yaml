@@ -78,7 +78,7 @@ pinch:
   limit_margin_deg: 2.5          # 모든 표본이 [하한 + 2.5, 상한 - 2.5] 안 (시뮬 joint_margin 0.05 rad = 2.86 이하)
   qdd_max_deg_s2: 70.0           # 시뮬 real_arm 프로필 1.2 rad/s^2 = 68.8
   dt_range_s: [0.002, 0.02]
-  max_duration_s: 30.0
+  max_duration_s: 600.0          # 2026-11-23 사용자: "30초 넘는 거 신경 쓰지 마, 없애 버려" (예전 30.0). 사실상 제한 없음
   start_tol_deg: 0.35            # 궤적 시작 = 실물 측정 자세
   check_step_deg: 0.5            # 모델 검사 간격 (관절 이동량)
   check_timeout_s: 3.0

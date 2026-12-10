@@ -123,9 +123,10 @@ def test_checker_refuses(case):
         tr = traj(home + R([0.5, 0, 0, 0, 0, 0]), [10, 0, 0, 0, 0, 0], peak_deg_s=10)
     elif case == "sha":
         tr = traj(home, [10, 0, 0, 0, 0, 0], peak_deg_s=10, robot_sha="0" * 64)
-    elif case == "long":
-        q, qd = min_jerk(home, home + R([10, 0, 0, 0, 0, 0]), 31.0)
-        tr = parse(msg(q, qd), 10_000)
+    elif case == "long":                   # just over the configured limit (motion.yaml pinch.max_duration_s)
+        T = acceptance().max_duration_s + 1.0
+        q, qd = min_jerk(home, home + R([10, 0, 0, 0, 0, 0]), T, dt=0.02)
+        tr = parse(msg(q, qd, dt=0.02), int(T / 0.02) + 10)
     elif case == "dt":
         q, qd = min_jerk(home, home + R([10, 0, 0, 0, 0, 0]), 3.0, dt=0.05)
         tr = parse(msg(q, qd, dt=0.05), 10_000)

@@ -33,7 +33,7 @@ KEYS = set("NSVYHXUROEGQCF")        # C: save a colour + depth scene (--record-s
 MOUSE_KINDS = ("press", "move", "release", "cancel")
 ACTIONS = ("step", "run", "stop", "confirm_run", "answer", "undo", "redo", "reset", "viewport", "orbit")
 UI_COMMANDS = ("use_current_path", "resume", "edit_return", "return_reverse", "new_target", "save_paths",
-               "station_target")
+               "station_target", "object_route")
 REFUSAL = {"STALE_REVISION": "방금 경로가 바뀌었어요. 다시 확인해 주세요.", "BUSY": "검증이나 이동 중이에요.",
            "BUSY_EXECUTING": "이동 중이에요.", "NOT_ALLOWED": "지금 상태에서는 할 수 없어요.",
            "NO_PATH": "경로가 없어요.", "PATH_FAILED": "검증에 실패한 경로예요. 먼저 수정해 주세요.",
@@ -54,8 +54,10 @@ FAIL_OTHER = ("경로 검증 실패", "경로의 안전성을 확인하지 못�
 TOAST_TITLE = {"refused": "요청을 처리하지 않았어요", "hand_refused": "손 입력 확인", "calib": "카메라 정합",
                "regenerated": "경로를 다시 만들었어요", "auto_run_cancelled": "자동 이동 취소", "cancel": "취소했어요",
                "edit_end": "수정하지 않았어요", "voice_link": "쿠옹이", "workspace": "작업 가능 범위 밖",
-               "workspace_revert": "수정 전으로 되돌렸어요"}
-WARN_KINDS = ("refused", "hand_refused", "regenerated", "auto_run_cancelled", "workspace", "workspace_revert")
+               "workspace_revert": "수정 전으로 되돌렸어요", "objects_removed": "물체를 지웠어요",
+               "objects_unnamed": "물체 이름을 못 붙였어요"}
+WARN_KINDS = ("refused", "hand_refused", "regenerated", "auto_run_cancelled", "workspace", "workspace_revert",
+              "objects_unnamed")
 # app questions (voice/sim_link.py) -> answer chips: (label, dispatcher command, extra fields)
 ANSWERS = (
     ("검증 후 이동할까요?", (("검증 후 이동", "use_current_path", {"auto_run": True}),)),
@@ -124,10 +126,26 @@ def _station_chips(session, last: str) -> list | None:
     return None
 
 
-def answer_chips(chat: list, rev: int, session=None) -> list:
+def _object_chips(session, last: str, tcp=None) -> list | None:
+    """Camera objects (--objects): answers to "다음은 어느 물체로 갈까요?" - a route to each named object from where
+    the arm is (not the one it stands above), and the way back after an arrival. None = not that question."""
+    if "다음은 어느 물체로 갈까요" not in last or getattr(session, "objects", None) is None:
+        return None
+    from .scene_objects import objects_under
+    here = set(objects_under(session.objects, tcp)) if tcp is not None else set()
+    chips = [(o.label, "object_route", {"object_ids": [o.oid]}) for o in session.objects.objects
+             if o.source == "gemini" and o.status == "ok" and o.oid not in here][:4]
+    if "물체 위에 도착" in last:
+        chips.append(("반대로 돌아가기", "return_reverse", {}))
+    return chips
+
+
+def answer_chips(chat: list, rev: int, session=None, tcp=None) -> list:
     """Chips under 쿠옹이's last bubble when it is one of the app's questions (one click = that answer)."""
     last = _last_kuong(chat)
     station = _station_chips(session, last) if session is not None else None
+    if station is None and session is not None:
+        station = _object_chips(session, last, tcp)
     if station is not None:
         return [{"label": label, "command": cmd, "fields": fields, "rev": rev} for label, cmd, fields in station]
     for key, chips in ANSWERS:
@@ -154,6 +172,8 @@ def suggestions(session, chat: list) -> list[str]:
         return ["응", "아니, 더 고칠래"]
     if "돌아오는 길을 수정할까요" in last:
         return ["돌아오는 길 수정할래", "반대로 돌아가"]
+    if "다음은 어느 물체로 갈까요" in last:
+        return ["(물체 이름)로 가줘", "물체 다시 찾아 줘"]
     if session.edit_mode or st == "FAILED":
         return ["여기 위로 조금", "앞쪽으로 2센티", "이전으로", "수정 완료"]
     return []
@@ -258,21 +278,31 @@ def apply_action(session, d, act: dict, dispatcher) -> tuple[list[str], str]:
 
 
 def ui_state(session, *, alerts: Alerts, chat: list, hint: str, voice_connected: bool, calib: dict | None,
-             arm_badge: str, tcp, frame_wh: tuple[int, int], enabled: dict) -> dict:
+             arm_badge: str, tcp, frame_wh: tuple[int, int], enabled: dict, chat_partial=frozenset(),
+             muted: bool = False) -> dict:
     t = session.target
+    rp = getattr(session, "ready_pose", None)
+    at_home = tcp is not None and rp is not None and session.state != "EXECUTING" and \
+        float(np.linalg.norm(np.asarray(tcp, float) - rp.p_m)) < getattr(session, "HOME_TOL_M", 0.003)
     return {
         "state": session.state, "rev": session.rev, "phase": getattr(session, "phase", "outbound"),
         "menu": menu_state(session), "edit_mode": bool(session.edit_mode),
         "can_undo": bool(session.edit is not None and session.edit.editor.can_undo),
         "can_redo": bool(session.edit is not None and session.edit.editor.can_redo),
         "auto_run": session.auto_run is not None,
+        # the HOME path is being checked or run (Session.cmd_go_home), or the arm is at HOME: no 홈으로 button
+        "going_home": getattr(session, "move_kind", "") == "return_home" and session.state in ("VALIDATING", "PASSED",
+                                                                                               "EXECUTING"),
+        "at_home": bool(at_home),
+        "live_hold": bool(getattr(session, "live_hold", False)),   # 물체 인식 멈춤 (경로 수정 중)
         "target": None if t is None else {"r_cm": round(float(t.r_m) * 100, 1),
                                           "theta_deg": round(float(np.degrees(t.theta_rad)), 1)},
         "heights": heights(session, tcp),
-        "chat": [{"id": f"{tm:.3f}", "role": role, "text": text} for tm, role, text in chat],
-        "chips": answer_chips(chat, session.rev, session),
+        "chat": [{"id": f"{tm:.3f}", "role": role, "text": text, "partial": tm in chat_partial}   # partial: still
+                 for tm, role, text in chat],                                                       # being spoken
+        "chips": answer_chips(chat, session.rev, session, tcp),
         "suggest": suggestions(session, chat),
-        "hint": hint, "voice": voice_connected, "calib": calib, "arm": arm_badge,
+        "hint": hint, "voice": voice_connected, "muted": bool(muted), "calib": calib, "arm": arm_badge,
         "toasts": alerts.current(), "dialog": alerts.dialog,
         "enabled": enabled, "frame": list(frame_wh),
     }
@@ -354,6 +384,9 @@ class WebUI:
             return self._state_seq, self._state
 
 
+CHAT_INPUT_MAX = 500                    # characters of one typed chat line
+
+
 def parse_input(msg) -> dict | None:
     """A browser input message -> the queued form, or None if it is not one we accept."""
     if not isinstance(msg, dict):
@@ -370,6 +403,11 @@ def parse_input(msg) -> dict | None:
         if msg.get("kind") not in MOUSE_KINDS or not (-0.05 <= u <= 1.05 and -0.05 <= v <= 1.05):
             return None
         return {"type": "mouse", "kind": msg["kind"], "u": u, "v": v}
+    if kind == "chat":                          # a line typed in the chat box (for 쿠옹이)
+        text = " ".join(str(msg.get("text", "")).split())
+        return {"type": "chat", "text": text} if 0 < len(text) <= CHAT_INPUT_MAX else None
+    if kind == "mute" and isinstance(msg.get("on"), bool):     # the chat panel's mute button
+        return {"type": "mute", "on": msg["on"]}
     if kind == "action" and msg.get("name") in ACTIONS:
         out = {"type": "action", "name": msg["name"]}
         for k in ("index", "command", "rev", "w", "h"):
@@ -380,7 +418,8 @@ def parse_input(msg) -> dict | None:
             if isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) <= 5000:
                 out[k] = float(v)
         if isinstance(msg.get("fields"), dict):
-            out["fields"] = {k: v for k, v in msg["fields"].items() if k in ("auto_run", "direction", "station")}
+            out["fields"] = {k: v for k, v in msg["fields"].items()
+                             if k in ("auto_run", "direction", "station", "object_ids")}
         return out
     return None
 

@@ -93,6 +93,7 @@ def notice_text(ev, session) -> str | None:
                  ("Y refused: not validated (EXECUTING)", "이미 이동 중이에요"),
                  ("Y refused", "검증을 통과한 경로가 없어요 (S → V 먼저)"),
                  ("H ignored", "홈 복귀는 대기·완료·중단 상태에서만 할 수 있어요"),
+                 ("HOME refused", "실물 로봇팔이 준비되지 않아 홈으로 갈 수 없어요"),
                  ("undo refused: no edit", "되돌릴 수정이 없어요"),
                  ("undo: Nothing", "되돌릴 수정이 없어요"),
                  ("redo: Nothing", "다시 실행할 수정이 없어요"),
@@ -136,6 +137,19 @@ def notice_text(ev, session) -> str | None:
         return "수정 모드 켜짐 - 점을 가리키고 집어서 옮기세요" if ev.data.get("on") else "수정 모드 꺼짐"
     if k == "workspace":                         # workspace map preview (--workspace-map): not spoken
         return "빨간 구간은 로봇팔이 닿을 수 없는 곳이에요. 안쪽으로 옮겨 주세요"
+    if k == "objects_unnamed":                   # the scan's Gemini call failed: depth obstacles only
+        if ev.data.get("carried"):
+            why = "오늘 사용량을 다 써서" if ev.data.get("quota") else "응답하지 않아"
+            return (f"Gemini가 {why} 지난 스캔 이름을 같은 자리 물체에 붙였어요 ({', '.join(ev.data['carried'])}). "
+                    "물체를 옮겼으면 다시 찾아 주세요")
+        if ev.data.get("quota"):
+            return "Gemini 오늘 사용량을 다 써서 물체 이름을 못 붙였어요. 깊이로 잡은 이름 없는 물체만 피해요"
+        return "Gemini가 응답하지 않아 물체 이름을 못 붙였어요. 물체를 다시 찾아 주세요 (F)"
+    if k == "objects_removed":                   # voice "~ 지워": what is no longer drawn nor avoided
+        parts = list(ev.data.get("labels", []))
+        if ev.data.get("unknown"):
+            parts.append(f"이름 없는 물체 {ev.data['unknown']}개")
+        return f"{', '.join(parts)} - 화면에서 지우고 피하지 않아요 (물체를 다시 찾으면 돌아와요)"
     if k == "workspace_revert":
         return "작업 가능 범위 밖에서 놓아서 이번 수정을 취소했어요 (수정 전 경로)"
     if k == "hand_refused":
@@ -143,8 +157,8 @@ def notice_text(ev, session) -> str | None:
         return REFUSAL_TEXT.get(ev.data.get("reason", ""), "손 입력을 처리하지 않았어요")
     if k == "calib":
         c = ev.data.get("calib")
-        return {"verified": "카메라 정합 확인됨 (기준 표지)", "moved": "카메라가 움직였어요 - 다시 보정하세요 (3D 핀치 꺼짐)",
-                "not_visible": "기준 표지가 안 보여 정합을 확인할 수 없어요 (3D 핀치 꺼짐)"}.get(c)
+        return {"verified": "정합 xy 오차가 기준 안으로 돌아왔어요", "moved": "정합 xy 오차가 커졌어요 (확인용: 기능은 그대로)",
+                "not_visible": "기준 표지가 안 보여 정합 xy 오차를 잴 수 없어요"}.get(c)
     return None
 
 

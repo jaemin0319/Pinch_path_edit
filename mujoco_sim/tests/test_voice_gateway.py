@@ -64,7 +64,6 @@ def test_contract_refusals_change_nothing(scene, cfg, data):
         s.handle_key("S", data)                                # a button moves the state on
     r = v("use_current_path", rev=stale)                       # answer decided before the button
     assert not r["accepted"] and r["reason_code"] == "STALE_REVISION" and s.state == "SELECTED"
-    assert v("return_home")["reason_code"] == "NOT_ALLOWED"
     assert v("new_target", rev=None)["accepted"] is True       # N's generator (band +25..+35 first)
     assert s.target_label == "New #1" and 25 <= np.degrees(s.target.theta_rad) <= 35
 
@@ -199,9 +198,10 @@ def test_socket_roundtrip_runs_in_drain(scene, cfg, data):
         conn = connect(gw.address)
         import json
         got.append(json.loads(conn.recv_bytes()))                # hello
+        got.append(json.loads(conn.recv_bytes()))                # the mute button's state
         conn.send_bytes(json.dumps({"v": 1, "type": "command", "command": "start_edit", "request_id": "a",
                                     "expected_rev": got[0]["status"]["rev"]}).encode())
-        while len(got) < 3:                                      # result + forwarded edit_mode event
+        while len(got) < 4:                                      # result + forwarded edit_mode event
             got.append(json.loads(conn.recv_bytes()))
         conn.close()
 
@@ -214,7 +214,7 @@ def test_socket_roundtrip_runs_in_drain(scene, cfg, data):
     t.join(1)
     gw.close()
     kinds = [g["type"] for g in got]
-    assert kinds[0] == "hello" and "result" in kinds and "event" in kinds
+    assert kinds[0] == "hello" and kinds[1] == "mic_mute" and "result" in kinds and "event" in kinds
     res = next(g for g in got if g["type"] == "result")
     assert res["accepted"] and res["status"]["edit_mode"] is True
     assert (tmp_path / "pinch").stat().st_mode & 0o777 == 0o700
@@ -230,3 +230,42 @@ def test_request_past_its_deadline_is_never_executed(scene, cfg, data):
                                       "expected_rev": s.rev, "deadline_unix": time.time() - 0.1})
     assert not r["accepted"] and r["reason_code"] == "REQUEST_EXPIRED"
     assert s.state == "GENERATED" and s.target_label == "fixed" and r["rev"] == r["rev_before"]
+
+
+def test_a_line_typed_in_the_page_and_the_mute_button_go_to_the_voice_process(scene, cfg, data):
+    """The page's chat box -> {"type": "user_text"} to the connected voice process; nobody connected -> False.
+    The mute button (2026-12-07 "음소거 버튼"): set before the voice process connects, it is told right after hello;
+    a change is sent at once."""
+    import json
+    import os
+    import shutil
+    import tempfile
+    from pathlib import Path
+    short = Path(tempfile.mkdtemp(prefix="pv", dir=os.environ.get("XDG_RUNTIME_DIR") or "/tmp"))  # AF_UNIX length
+    s = _session(scene, cfg, data)
+    gw = VoiceGateway(str(short / "pinch" / "voice.sock")).start(s)
+    assert gw.user_text("안녕") is False                          # no voice process yet
+    gw.set_muted(True)
+    got = []
+
+    def client():
+        conn = connect(gw.address)
+        for _ in range(4):                                       # hello, mute on, the typed line, mute off
+            got.append(json.loads(conn.recv_bytes()))
+        conn.close()
+
+    t = threading.Thread(target=client)
+    t.start()
+    t0, sent = time.time(), False
+    while t.is_alive() and time.time() - t0 < 10:
+        gw.drain(s, data)
+        if gw.connected and not sent:
+            sent = gw.user_text("  국그릇으로\n가자 ")
+            gw.set_muted(False)
+        time.sleep(0.01)
+    t.join(1)
+    gw.close()
+    shutil.rmtree(short, ignore_errors=True)
+    assert sent and got[0]["type"] == "hello" and got[1] == {"v": 1, "type": "mic_mute", "on": True}
+    assert got[2] == {"v": 1, "type": "user_text", "text": "국그릇으로 가자"}
+    assert got[3] == {"v": 1, "type": "mic_mute", "on": False} and gw.muted is False

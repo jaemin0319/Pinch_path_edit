@@ -86,6 +86,19 @@ body.chat-open .rail-open { display: none; }
 .chat-close { left: calc(525.6 * var(--u)); top: calc(166.3 * var(--u)); }
 body:not(.chat-open) .chat-close { display: none; }
 .side-close { left: calc(384 * var(--u)); top: calc(152 * var(--u)); }
+/* mute: a white circle on the chat panel's right edge, level with the input row (bottom right); with the panel folded
+   it sits on the rail's edge (--content-left moves, so the button slides along with the panel) */
+.mic-mute { position: absolute; z-index: 25; width: calc(69.78 * var(--u)); height: calc(69.78 * var(--u));
+  left: calc(var(--content-left) - 34.89 * var(--u)); top: calc(var(--sh) - 127.5 * var(--u));
+  border-radius: 50%; background: #fff; border: calc(0.97 * var(--u)) solid #fff;
+  box-shadow: 0 calc(11.63 * var(--u)) calc(15.5 * var(--u)) rgba(30, 30, 30, 0.2);
+  display: flex; align-items: center; justify-content: center; transition: left 0.25s ease, background 0.15s; }
+.mic-mute svg { width: calc(28 * var(--u)); height: calc(28 * var(--u)); stroke: var(--ink); }
+.mic-mute .slash { display: none; }
+.mic-mute:hover { background: #f3f3f3; }
+.mic-mute.on, .mic-mute.on:hover { background: var(--red); }
+.mic-mute.on svg { stroke: #fff; }
+.mic-mute.on .slash { display: inline; }
 
 /* ---------------------------------------------------------------- expanded sidebar */
 .sidebar {
@@ -157,6 +170,7 @@ body:not(.chat-open) .chat { display: none; }
 .bubble.user { align-self: flex-end; background: var(--red); color: #fff; text-align: right;
   border-radius: calc(19.4 * var(--u)) calc(19.4 * var(--u)) 0 calc(19.4 * var(--u)); }
 .bubble.user + .bubble.kuong, .bubble.kuong + .bubble.user, .chips + .bubble { margin-top: calc(28 * var(--u)); }
+.bubble.user.partial { opacity: 0.6; }   /* still speaking: the text grows in this bubble */
 .bubble.typing { display: flex; align-items: center; gap: calc(7.75 * var(--u)); width: fit-content; }
 .dots { display: flex; gap: calc(3 * var(--u)); width: calc(23.3 * var(--u)); justify-content: center; }
 .dots i { width: calc(3.9 * var(--u)); height: calc(3.9 * var(--u)); border-radius: 50%; background: var(--ink);

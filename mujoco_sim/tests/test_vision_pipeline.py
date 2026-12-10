@@ -2,6 +2,7 @@
 masks), whole-arm obstacle checks, validation bound to the scene, the detour planner, and the workspace-map revert
 of an edit released outside the map."""
 import base64
+import dataclasses
 import json
 
 import cv2
@@ -156,6 +157,138 @@ def test_an_object_without_depth_becomes_a_tall_column(sim):
     assert np.all(o.box_lo[:2] <= lo[:2]) and np.all(o.box_hi[:2] >= hi[:2])
     with pytest.raises(ValueError, match="no measured top"):
         goal_above(o, pc)
+
+
+def test_only_what_stands_over_the_desk_area_is_looked_at(sim):
+    """desk_polygon (2026-11-23 user: "책상 위만"): a named object and an unnamed blob outside it are left out."""
+    w, objs = sim["w"], sim["objs"]
+    seg = [SegObject(o.label(), (0, 0, 1, 1), sim["truth"][o.name], "truth") for o in objs[1:]]   # objs[0]: no mask
+    everything = extract(seg, sim["depth"], PinholeDeprojector(w.cam), sim["known"], PerceptionConfig())
+    assert len([o for o in everything.objects if o.source == "depth"]) == 1
+    # a desk area that leaves out objs[0] (unnamed) and objs[1] (named), keeps the rest and the robot base (0, 0)
+    pts = {o.name: o.aabb() for o in objs}
+    out_names = {objs[0].name, objs[1].name}
+    keep = [o for o in objs if o.name not in out_names]
+    big = np.array([[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]])
+
+    def outside(o):
+        lo, hi = pts[o.name]
+        return lo[:2] - 0.03, hi[:2] + 0.03
+    # a half-plane rectangle that holds every kept object and misses the one left out, for each of the two
+    checked = []
+    for o_out in (objs[0], objs[1]):
+        lo, hi = outside(o_out)
+        kept_box = [k.aabb() for k in keep]
+        # a rectangle that holds all kept objects and misses o_out, if one exists along x or y
+        for axis in (0, 1):
+            for side in ("below", "above"):
+                if side == "below" and all(kb[1][axis] + 0.03 < lo[axis] for kb in kept_box):
+                    poly = big.copy()
+                    poly[poly[:, axis] > 0, axis] = lo[axis]
+                elif side == "above" and all(kb[0][axis] - 0.03 > hi[axis] for kb in kept_box):
+                    poly = big.copy()
+                    poly[poly[:, axis] < 0, axis] = hi[axis]
+                else:
+                    continue
+                snap = extract(seg, sim["depth"], PinholeDeprojector(w.cam), sim["known"],
+                               PerceptionConfig(desk_polygon=tuple(map(tuple, poly))))
+                labels = [o.label for o in snap.objects if o.source == "gemini"]
+                for k in keep:
+                    assert k.label() in labels
+                if o_out is objs[1]:
+                    assert o_out.label() not in labels and (o_out.label(), "off the desk") in snap.dropped
+                else:
+                    assert not [o for o in snap.objects if o.source == "depth"]
+                checked.append(o_out.name)
+                break
+            else:
+                continue
+            break
+    assert checked, "no desk rectangle separates the objects in this scene"
+
+
+def test_in_polygon_and_the_desk_area_file(tmp_path):
+    from pinch_sim.canvas import set_robot_pose, world_to_cal
+    from pinch_sim.real_objects import area_top, desk_area
+    from pinch_sim.scene_objects import in_polygon
+    sq = [(0, 0), (1, 0), (1, 1), (0, 1)]
+    assert in_polygon(np.array([[0.5, 0.5], [1.5, 0.5], [np.nan, 0.5]]), sq).tolist() == [True, False, False]
+    assert desk_area(tmp_path / "desk_area.yaml") == (None, "no desk_area.yaml")
+    f = tmp_path / "desk_area.yaml"
+    f.write_text("x_m: [-0.5, 0.95]\ny_m: [-0.307, 0.573]\n", encoding="utf-8")
+    try:
+        set_robot_pose(0.0, 0.003, -90.0)                          # the real arm's robot_pose.yaml
+        poly, src = desk_area(f)
+        cal = world_to_cal(np.array([[x, y, 0.0] for x, y in poly]))
+        assert np.allclose(sorted(cal[:, 0]), [-0.5, -0.5, 0.95, 0.95], atol=1e-3)
+        assert np.allclose(sorted(cal[:, 1]), [-0.307, -0.307, 0.573, 0.573], atol=1e-3)
+        assert in_polygon(np.array([[0.0, 0.0], [0.0, 0.4]]), poly).tolist() == [True, False]   # base / the wall
+    finally:
+        set_robot_pose()
+    assert area_top(f) is None and area_top(tmp_path / "none.yaml") is None      # no z_max_m: no height limit
+    f.write_text("x_m: [-0.3, 0.3]\ny_m: [0.0, 0.3]\nz_max_m: 0.25\n", encoding="utf-8")
+    assert area_top(f) == 0.25
+    f.write_text("x_m: [-0.3, 0.3]\ny_m: [0.0, 0.3]\nz_max_m: 0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="z_max_m"):
+        area_top(f)
+    f.write_text("x_m: [1, 0]\ny_m: [0, 1]\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="empty"):
+        desk_area(f)
+
+
+def test_what_is_left_of_the_robot_around_its_model_is_not_an_obstacle(sim, cfg):
+    """The real arm is thicker than its model: its surface in front of the model survives `known`. Simulated by not
+    removing the robot at all: every blob that is mostly in the robot zone goes, the objects stay."""
+    w, objs = sim["w"], sim["objs"]
+    q = w.d.qpos[w.idx.qpos]
+    zone = KnownGeometry(cfg, w.cam).zone(q, PerceptionConfig().robot_zone_dilate_px)
+    seg = [SegObject(o.label(), (0, 0, 1, 1), sim["truth"][o.name], "truth") for o in objs]
+    no_known = np.zeros_like(sim["known"])
+    truth = {o.label(): o.aabb() for o in objs}
+
+    def grown(snap):                     # how far any box reaches beyond its object (robot blobs merge into boxes)
+        return max(float(np.max(np.concatenate([truth[o.label][0] - o.box_lo, o.box_hi - truth[o.label][1]])))
+                   for o in snap.objects if o.source == "gemini")
+    raw = extract(seg, sim["depth"], PinholeDeprojector(w.cam), no_known, PerceptionConfig())
+    assert [o for o in raw.objects if o.source == "depth"] or grown(raw) > 0.1     # the robot became an obstacle
+    snap = extract(seg, sim["depth"], PinholeDeprojector(w.cam), no_known, PerceptionConfig(), robot_zone=zone)
+    assert not [o for o in snap.objects if o.source == "depth"] and grown(snap) < 0.04
+    assert sorted(o.label for o in snap.objects) == sorted(o.label() for o in objs)
+    assert ("unknown", "the robot itself") in snap.dropped
+    # a mask Gemini labels as the robot is the robot; the same pixels under another name stay an object
+    robot_px = zone & ~np.any(np.stack(list(sim["truth"].values())), axis=0)
+    arm = SegObject("white robot arm", (0, 0, 1, 1), robot_px, "truth")
+    snap = extract(seg + [arm], sim["depth"], PinholeDeprojector(w.cam), sim["known"], PerceptionConfig(),
+                   robot_zone=zone)
+    assert ("white robot arm", "the robot itself") in snap.dropped
+    assert "white robot arm" not in [o.label for o in snap.objects]
+    # any other name on the robot's own surface (its depth is the model's: `known`) is the robot too (2026-12-07:
+    # the white arm came out as an object)
+    snap = extract(seg + [dataclasses.replace(arm, label="white bottle")], sim["depth"], PinholeDeprojector(w.cam),
+                   sim["known"], PerceptionConfig(), robot_zone=zone)
+    assert ("white bottle", "the robot itself") in snap.dropped
+    assert sorted(o.label for o in snap.objects if o.source == "gemini") == sorted(o.label() for o in objs)
+
+
+def test_nothing_higher_than_the_area_top_is_an_object(sim):
+    """max_height_m (desk_area.yaml z_max_m; 2026-12-07 user: "z=25cm안에만 물체가 생긴다고 가정"): an object mostly
+    above it is left out, and no box (named, unnamed or an unmeasured column) reaches over it."""
+    w, objs = sim["w"], sim["objs"]
+    seg = [SegObject(o.label(), (0, 0, 1, 1), sim["truth"][o.name], "truth") for o in objs]
+    d = PinholeDeprojector(w.cam)
+    free = extract(seg, sim["depth"], d, sim["known"], PerceptionConfig())
+    high = extract(seg, sim["depth"], d, sim["known"], PerceptionConfig(max_height_m=1.0))
+    assert [(o.label, o.box_hi.round(4).tolist()) for o in high.objects] == \
+        [(o.label, o.box_hi.round(4).tolist()) for o in free.objects]
+    assert min(o.aabb()[1][2] for o in objs) > 0.04                       # every object reaches well over 2 cm
+    pc = PerceptionConfig(max_height_m=0.02)
+    low = extract(seg, sim["depth"], d, sim["known"], pc)
+    assert {(o.label(), "off the desk") for o in objs} <= set(low.dropped)
+    assert all(o.box_hi[2] <= 0.02 + pc.margin_z_m + 1e-9 for o in low.objects)
+    # a mask whose depth cannot be measured gets a column: no higher than the top either
+    dead = SegObject("silver can", (0, 0, 1, 1), sim["truth"][objs[0].name], "truth")
+    col = extract([dead], np.zeros_like(sim["depth"]), d, None, PerceptionConfig(max_height_m=0.25))
+    assert [o.status for o in col.objects] == ["measure_failed"] and col.objects[0].box_hi[2] == 0.25
 
 
 def test_target_by_label_never_guesses():
@@ -408,6 +541,48 @@ def test_an_edit_during_prevalidation_drops_the_check_and_edits(scene, cfg, data
     assert s.state == "GENERATED" and s.report is None and s.edit.dragging
     s.edit_cancel()
     s.close()
+
+
+def _go(s, d):
+    """The resting route is pre-validated, then "이대로 가자" runs it to the end (simulation)."""
+    for _ in range(3):
+        s.watch(d)
+        s._pv_since -= 1.0
+    s.watch(d)
+    assert s.state == "PASSED", s.report.blocking() if s.report else s.message
+    from pinch_sim.voice_gateway import Dispatcher
+    res = Dispatcher().handle(s, d, {"v": 1, "type": "command", "command": "use_current_path",
+                                     "request_id": f"go{s.rev}", "expected_rev": s.rev, "auto_run": True})
+    assert res["accepted"] and s.state == "EXECUTING"
+    while s.state == "EXECUTING":
+        s.physics_step(d)
+    assert s.state == "DONE", s.message
+
+
+def test_one_object_after_another_from_where_the_arm_is(route_session, data):
+    """"물병으로 가줘" -> "이제 큐브로" -> "다시 물병으로": no way back in between; each route starts where the last
+    one ended, although the gripper is then inside the inflated box of the object it stands above."""
+    from pinch_sim.scene_objects import objects_under
+    s = route_session
+    bottle = s.objects.objects[0]
+    _go(_plan(s, data, ["g0"]), data)
+    assert s.status()["last_exec"]["objects"] == ["green bottle"]
+    tcp = s.robot_state(data).tcp.p_m
+    assert np.linalg.norm(tcp - (bottle.top_centre + [0, 0, 0.01])) < 0.003
+    assert objects_under(s.objects, tcp) == ["g0"] and tcp[2] < bottle.box_hi[2] + 0.01   # in its 10 mm clearance
+    assert s.cmd_object_route(["g0"], data) == (False, "ALREADY_THERE")
+    from pinch_sim.webui import answer_chips                      # the web panel's answers: the other objects
+    chips = answer_chips([(0.0, "kuong", "물체 위에 도착했어요. 다음은 어느 물체로 갈까요?")], s.rev, s, tcp)
+    assert [c["label"] for c in chips] == ["red cube", "yellow tape", "반대로 돌아가기"]
+    assert chips[0]["command"] == "object_route" and chips[0]["fields"] == {"object_ids": ["g1"]}
+    _plan(s, data, ["g1"])
+    assert s.route_state == "ready", s.route_error
+    assert s.route["from"] == ["green bottle"] and np.linalg.norm(s.path.points_m[0] - tcp) < 1e-3
+    _go(s, data)
+    assert s.status()["last_exec"]["objects"] == ["red cube"]
+    _plan(s, data, ["g1", "g0"])                                  # "큐브 찍고 물병으로" from the cube: the cube is done
+    assert s.route_state == "ready" and s.route["from"] == ["red cube"], s.route_error
+    assert s.route["ids"] == ["g0"]
 
 
 def test_route_refusals(route_session, data):

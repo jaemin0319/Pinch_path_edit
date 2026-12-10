@@ -6,5 +6,6 @@ _ws="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 unset PYTHONPATH
 export PIP_CACHE_DIR="$_ws/.cache/pip" XDG_CACHE_HOME="$_ws/.cache/xdg" TMPDIR="$_ws/.tmp"
 export PYTHONPATH="$_ws/src"
+export OPENBLAS_NUM_THREADS=1   # numpy's BLAS threads spin on small products: 11 cores for 4 ms of work (2026-12-07)
 mkdir -p "$TMPDIR" "$PIP_CACHE_DIR" "$XDG_CACHE_HOME"
 source "${PINCH_VENV:-$_ws/.venv}/bin/activate"

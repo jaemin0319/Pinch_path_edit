@@ -60,3 +60,4 @@ def test_user_directions_are_fixed_to_the_calibration_axes():
     for side in ("right", "front", "behind", "left"):   # right x away = up for every side (no mirrored sets)
         a = user_axes(side)
         assert np.allclose(np.cross(a["right"], a["away"]), a["up"])
+

@@ -36,7 +36,7 @@ def test_stage_follows_session_through_buttons(scene, cfg, data):
     while s.state == "EXECUTING":
         s.physics_step(data)
     assert progress_stage(s) == (3, "완료")
-    s.handle_key("H", data)
+    s.cmd_return(data)                                      # the step-by-step HOME path (H now runs it: test_go_home)
     assert progress_stage(s) == (0, "홈 복귀 경로")       # return path starts over
     s.handle_key("X", data)
     assert stage(s) == 0
@@ -163,3 +163,27 @@ def test_notices_explain_refusals_and_failures(scene, cfg, data):
     s.handle_key("S", data)
     s.handle_key("V", data)
     assert notes.current()[-1].startswith("검증 실패:") and "작업 공간" in notes.current()[-1]
+
+
+def test_nothing_is_drawn_before_the_first_target(scene, cfg, data):
+    """2026-12-07 user: "처음 시뮬켜졌을때 … 처음엔 아무것도 보이지 않게 해줘": the app makes no target at start (only with
+    --target-r or --start-target); the screen, the page and the monitor have nothing to draw and nothing breaks."""
+    from pinch_sim.webui import Alerts, ui_state
+    m, idx, sha = scene
+    s = Session(m, idx, sha, cfg, data, threaded=False)
+    ov = build_overlay(s, data)
+    assert s.state == "HOLD" and s.path is None and s.target is None
+    assert ov.path is None and ov.tcp_goal is None and ov.floor_point is None and ov.approach is None
+    st = ui_state(s, alerts=Alerts(lambda *a, **k: ""), chat=[], hint="", voice_connected=False, calib=None,
+                  arm_badge="", tcp=data.site_xpos[s.idx.tcp_site].copy(), frame_wh=(640, 480), enabled={})
+    assert st["heights"] is None and st["target"] is None and st["at_home"] is True
+    assert progress_stage(s)[0] == -1                         # no step lit yet
+    out = MonitorUI(Layout(640, 480, 1.1)).render(np.zeros((480, 640, 3), np.uint8), s, [("N", "new", True)], [], [])
+    assert out is not None and out.ndim == 3                  # the side_cam monitor draws an empty HOLD too
+
+
+def test_the_app_makes_no_start_target_unless_asked():
+    import inspect
+    from pinch_sim import app
+    src = inspect.getsource(app.main)
+    assert "elif a.start_target:\n        session.cmd_new_target(d, count_as_new=False)" in src

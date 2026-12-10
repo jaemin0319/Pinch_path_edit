@@ -15,7 +15,8 @@ from voice.turn_log import TurnLogger
 
 def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog='python3 -m voice', description='음성으로 로봇 경로 수정 명령 받기 (ChatKHU)')
-    p.add_argument('--text', action='store_true', help='마이크 대신 키보드로 문장을 입력한다')
+    p.add_argument('--text', action='store_true',
+                   help='마이크 없이 글로만 대화한다 (기본은 말과 글을 함께 받는다: 마이크, 터미널, 시뮬레이터 채팅창)')
     p.add_argument('--sim', nargs='?', const='', metavar='SOCKET',
                    help='가짜 처리 대신 MuJoCo 시뮬레이터(pinch_sim --voice-gateway)에 명령을 보낸다')
     p.add_argument('--fail', action='store_true', help='수정 함수가 실패 결과를 돌려준다 (텍스트 모드에서는 /fail 로 켜고 끈다)')
@@ -54,8 +55,8 @@ async def run(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     if args.prompt:
         cfg.prompt_path = args.prompt.resolve()
-    elif args.sim is not None:  # 시뮬레이터용 지시문 (v9: v8 + 카메라 물체 경로)
-        cfg.prompt_path = (Path(__file__).parent / 'prompts' / 'system_v9.md').resolve()
+    elif args.sim is not None:  # 시뮬레이터용 지시문 (v12: v11 + 물체에서 물체로, 도착해도 돌아오는 길을 묻지 않는다)
+        cfg.prompt_path = (Path(__file__).parent / 'prompts' / 'system_v12.md').resolve()
     if args.mic:
         cfg.mic = args.mic
     old = old_voice_processes()
@@ -75,7 +76,7 @@ async def run(args: argparse.Namespace) -> int:
         console.info(f'시뮬레이터 연결됨 (rev {editor.rev}). "{cfg.wake_word}, 경로 수정할래"라고 말하면 수정 모드가 켜집니다.')
     else:
         editor = FakeEditor(cfg.amount_cm, cfg.fail_mode or args.fail, cfg.fail_reason)
-    mode = 'text' if args.text else 'mic'
+    mode = 'text' if args.text else 'mic_text'
     logger = TurnLogger(cfg.log_dir, prompt_version=cfg.prompt_version, input_mode=mode, model=cfg.model)
 
     mic = speaker = lines = None
@@ -87,10 +88,11 @@ async def run(args: argparse.Namespace) -> int:
             except audio_io.AudioError as exc:
                 console.warn(f'스피커 없이 진행합니다: {exc}')
                 speaker = None
-        if args.text:
-            lines = asyncio.Queue()
-            start_stdin_reader(asyncio.get_running_loop(), lines)
-        else:
+        # 글은 늘 받는다: 터미널 한 줄, 시뮬레이터 채팅창 한 줄 (2026-12-07 사용자: "채팅모드랑 음성모드랑 굳이
+        # 구분하지마. 늘 둘다 가능하게"). 마이크가 있으면 터미널 입력이 끝나도(EOF) 대화는 이어진다
+        lines = asyncio.Queue()
+        start_stdin_reader(asyncio.get_running_loop(), lines)
+        if not args.text:
             device = audio_io.resolve_input_device(cfg.mic or None, audio_io.list_input_devices())
             mic = audio_io.MicrophoneStream(device)
             mic.open()
@@ -103,7 +105,8 @@ async def run(args: argparse.Namespace) -> int:
             console.info(f'문장을 입력하세요. 예: "{cfg.wake_word}, 가운데를 위로 조금 올려줘". /fail 로 실패 모드 전환, q 로 끝.')
         else:
             console.info((f'"{cfg.wake_word}"라고 부른 뒤 말하세요.' if cfg.wake_required else
-                          '호출어 없이 바로 말하세요.') + ' 끝내려면 Ctrl+C.')
+                          '호출어 없이 바로 말하세요.') + ' 이 터미널' + (', 시뮬레이터 채팅창' if args.sim is not None else '')
+                         + '에 글로 입력해도 됩니다 (Enter). 끝내려면 Ctrl+C 또는 q.')
 
         assistant = LiveAssistant(cfg, editor, logger, mic=mic, speaker=speaker, lines=lines,
                                   echo_input=args.text and not sys.stdin.isatty())

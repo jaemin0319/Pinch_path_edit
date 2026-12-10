@@ -164,3 +164,18 @@ def test_server_streams_frames_and_state(server):
     n = int(r.readline().decode().split(":")[1])
     r.readline()
     assert r.read(n)[:2] == b"\xff\xd8"                                          # a JPEG
+
+
+def test_a_typed_chat_line_is_accepted_for_kuong():
+    """2026-12-07 user: "시뮬상에서 채팅을 쳐도 대화 가능하게": the chat box sends its line (one line, at most 500)."""
+    assert parse_input({"type": "chat", "text": "  국그릇으로\n 가자 "}) == {"type": "chat", "text": "국그릇으로 가자"}
+    assert parse_input({"type": "chat", "text": "   "}) is None
+    assert parse_input({"type": "chat", "text": "가" * 501}) is None
+    assert parse_input({"type": "chat"}) is None
+
+
+def test_the_mute_button_message():
+    """2026-12-07 user: "음소거 버튼": on / off only."""
+    assert parse_input({"type": "mute", "on": True}) == {"type": "mute", "on": True}
+    assert parse_input({"type": "mute", "on": False}) == {"type": "mute", "on": False}
+    assert parse_input({"type": "mute", "on": "yes"}) is None and parse_input({"type": "mute"}) is None

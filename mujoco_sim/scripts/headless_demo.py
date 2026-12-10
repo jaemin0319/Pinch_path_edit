@@ -107,7 +107,7 @@ def main():
     R.shot("generated")
     rows = [R.cycle("to_target")]
     R.step(0.5)
-    R.key("H")
+    R.s.cmd_return(R.d)          # the step-by-step HOME path (key H now validates and runs it)
     rows.append(R.cycle("return"))
     rows[-1]["ready_err_m"] = float(np.linalg.norm(R.s.kin.fk(R.d.qpos[R.idx.qpos]).p_m - R.s.ready_pose.p_m))
     out["fixed"] = rows
@@ -121,7 +121,7 @@ def main():
         row = R.cycle(f"trial{i}")
         row["target"] = tgt
         seeded.append(row)
-        R.key("H")
+        R.s.cmd_return(R.d)          # the step-by-step HOME path (key H now validates and runs it)
         seeded.append(R.cycle(f"trial{i}_return"))
     out["seeded"] = seeded
     R2 = Runner(cfg, f"seed{a.seed}_repeat", seed=a.seed)
